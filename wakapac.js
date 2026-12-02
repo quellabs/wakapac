@@ -182,6 +182,10 @@
     // Non-text input types that commit values via the change event.
     const CHANGE_INPUT_TYPES = new Set(['checkbox', 'radio', 'color', 'range', 'date', 'datetime-local', 'month', 'week', 'time', 'file']);
 
+    // Matches a `foreach:` binding anywhere in a foreach item's own template
+    // (see rebuildForeachesForBatch's leaf-item-mutation exception).
+    const NESTED_FOREACH_RE = /data-pac-bind\s*=\s*["'][^"']*\bforeach\s*:/;
+
     /**
      * Reverse mapping cache from virtual-key codes to human-readable names.
      * Populated on first use to avoid repeated reflection on wakaPAC.
@@ -957,6 +961,18 @@
 
             // Return the fully constructed access string
             return result;
+        },
+
+        /**
+         * Checks whether a path is the same as, or nested under, a base path.
+         * A genuine descendant path always starts with base + '.' (property)
+         * or base + '[' (index) — see pathArrayToString.
+         * @param {string} base - The candidate ancestor path.
+         * @param {string} candidate - The path to test against base.
+         * @returns {boolean} True if candidate equals or is nested under base.
+         */
+        isDescendantPath(base, candidate) {
+            return candidate === base || candidate.startsWith(base + '.') || candidate.startsWith(base + '[');
         },
 
         /**
@@ -4565,6 +4581,55 @@
         },
 
         /**
+         * Reduces an AST node down to the single addressable path it refers
+         * to, when it refers to one at all — e.g. the AST for `row.detail.lines`
+         * or `items[0].name` becomes that same dotted/bracketed string. A
+         * `ternary` node reduces to whichever branch is actually active,
+         * evaluating its condition the same way `evaluate()`'s own `case
+         * 'ternary'` does, then recursing into that branch — so a ternary
+         * guarding a path (`cond ? a.b : c.d`) is just one more reducible
+         * shape here, not a case the caller needs to special-case itself.
+         * @param {Object} node - AST node.
+         * @param {Object} [context] - Data context, needed only to evaluate a
+         *   `ternary` node's condition.
+         * @param {Object|null} [scope] - Scope resolver, needed only to
+         *   evaluate a `ternary` node's condition.
+         * @returns {string|null} The path string, or null if `node` doesn't
+         *   reduce to one (e.g. it contains a method call, computed index, or
+         *   operator).
+         */
+        nodeToPlainPath(node, context, scope) {
+            if (node.type === 'identifier') {
+                return node.name;
+            }
+
+            if (node.type === 'member') {
+                const objectPath = this.nodeToPlainPath(node.object, context, scope);
+                return objectPath === null ? null : `${objectPath}.${node.property}`;
+            }
+
+            if (node.type === 'index' && node.index.type === 'literal' && typeof node.index.value === 'number') {
+                const objectPath = this.nodeToPlainPath(node.object, context, scope);
+                return objectPath === null ? null : `${objectPath}[${node.index.value}]`;
+            }
+
+            if (node.type === 'ternary') {
+                let conditionValue;
+
+                try {
+                    conditionValue = this.evaluate(node.condition, context, scope);
+                } catch (_error) {
+                    return null;
+                }
+
+                const activeNode = conditionValue ? node.trueValue : node.falseValue;
+                return this.nodeToPlainPath(activeNode, context, scope);
+            }
+
+            return null;
+        },
+
+        /**
          * Checks if current token matches any of the given types
          * @param {...string} types - Token types to match
          * @returns {boolean} True if current token matches any type
@@ -5951,6 +6016,20 @@
         }
 
         /**
+         * Determines whether an object/array value should itself be wrapped in a
+         * reactive proxy. DOM nodes and other host objects or class instances are
+         * left untouched: they are not application data structures this runtime
+         * needs to track, and wrapping one in a Proxy breaks any native method on
+         * it that requires the real object as `this` (e.g. Node.prototype.closest
+         * throws "Illegal invocation" on a Proxy receiver).
+         * @param {*} value - The value being assigned or read
+         * @returns {boolean} True if the value is a plain object or array
+         */
+        function shouldWrapValue(value) {
+            return Array.isArray(value) || Utils.isPlainObject(value);
+        }
+
+        /**
          * Creates a wrapped array method that handles reactivity
          * @param {Array} target - The array being proxied
          * @param {string} methodName - The array method name (push, pop, etc.)
@@ -5971,7 +6050,7 @@
                 // Re-proxy all items with correct indices after the operation
                 // This ensures all objects have the proper path references
                 newArray.forEach((item, index) => {
-                    if (item && typeof item === 'object' && !item._isReactive) {
+                    if (shouldWrapValue(item) && !item._isReactive) {
                         const correctPath = currentPath.concat([index]);
                         newArray[index] = createProxy(item, correctPath);
                         newArray[index]._isReactive = true;
@@ -6089,7 +6168,7 @@
             }
 
             // If the value is an object/array and not already reactive, wrap it in a proxy
-            if (val && typeof val === 'object' && !val._isReactive && shouldMakeReactive(prop)) {
+            if (shouldWrapValue(val) && !val._isReactive && shouldMakeReactive(prop)) {
                 // Return raw value if the data is already proxied
                 if (val._externalProxy) {
                     return val;
@@ -6146,7 +6225,7 @@
             }
 
             // Wrap objects and arrays in proxies when they're assigned
-            if (newValue && typeof newValue === 'object') {
+            if (shouldWrapValue(newValue)) {
                 target[prop] = createProxy(newValue, propertyPath);
                 target[prop]._isReactive = true;
             } else {
@@ -6881,37 +6960,60 @@
      * brand-new elements that aren't part of the root array at all, so
      * treating the root as the source there would bind `item` to the wrong
      * (untransformed) value — see issue #198.
-     * @param {string} computedName - Name of the computed getter (e.g. `"filteredTodos"`).
+     *
+     * `computedName` is also, in practice, whatever raw expression a `foreach:`
+     * binding used — including a ternary guard (`cond ? path : fallback`),
+     * which is not a computed/data name at all. Reducing it via
+     * `ExpressionParser.nodeToPlainPath()` first — the same reducer used for
+     * any other path-shaped node — resolves a ternary source against
+     * whichever branch is actually active, keeping the rest of this method
+     * working against a plain path instead of corrupting it — see issue with
+     * nested `{{ }}` interpolation inside a ternary-sourced nested `foreach`.
+     * @param {string} computedName - Name of the computed getter (e.g. `"filteredTodos"`),
+     *   or a `foreach:` binding's raw source expression.
+     * @param {Element} [foreachElement] - The foreach element, needed to resolve
+     *   a ternary source's condition against the correct scope.
      * @returns {string|null} The source array property name (e.g. `"todos"`) or null if not found.
      */
-    Runtime.prototype.inferArrayRoot = function inferArrayRoot(computedName) {
+    Runtime.prototype.inferArrayRoot = function inferArrayRoot(computedName, foreachElement) {
+        const node = ExpressionCache.parseExpression(computedName);
+        const scope = foreachElement ? this.makeScopeResolverFor(foreachElement) : null;
+        const resolvedPath = node ? ExpressionParser.nodeToPlainPath(node, this.abstraction, scope) : null;
+        const lookupName = resolvedPath !== null ? resolvedPath : computedName;
+
         // Whether a computed's current output is identity-preserving can depend on
         // its data (e.g. a computed that branches between .map() and .filter()), so
         // the answer is only safe to cache within a single reactive-update pass, not
-        // for the component's lifetime — flushReactiveChanges() clears this cache
-        // before each pass. That still matters because a foreach nested inside
-        // another foreach's items gets fresh, unregistered DOM elements on every
-        // rebuild within the same pass (renderForeach replaces innerHTML wholesale)
-        // — without this cache, the identity check below would otherwise re-run,
-        // and re-evaluate the computed itself, once per outer item per outer render.
+        // for the component's lifetime — flushReactiveChanges() calls
+        // invalidateArrayRootCache() before each pass. That still matters because a
+        // foreach nested inside another foreach's items gets fresh, unregistered DOM
+        // elements on every rebuild within the same pass (renderForeach replaces
+        // innerHTML wholesale) — without this cache, the identity check below would
+        // otherwise re-run, and re-evaluate the computed itself, once per outer item
+        // per outer render.
+        //
+        // Cached by lookupName, not computedName: a ternary's raw expression text
+        // can resolve to a different active branch per item (same text, different
+        // scope), so only the already-resolved branch path is safe to reuse across
+        // sibling items within the pass.
         const cache = this.arrayRootCache;
 
-        if (cache.has(computedName)) {
-            return cache.get(computedName);
+        if (cache.has(lookupName)) {
+            return cache.get(lookupName);
         }
 
         // Step 1: Try dependency map (cheap and reliable if set up correctly).
-        let result = computedName; // Fallback if nothing matches below
+        let result = lookupName; // Fallback if nothing matches below
 
         for (const [rootProperty, dependentList] of this.dependencies) {
             const rootValue = this.abstraction[rootProperty];
             const isArrayRoot = Array.isArray(rootValue);
 
-            if (dependentList.has(computedName) && isArrayRoot) {
+            if (dependentList.has(lookupName) && isArrayRoot) {
                 let computedValue;
 
                 try {
-                    computedValue = this.abstraction[computedName];
+                    computedValue = this.abstraction[lookupName];
                 } catch (_error) {
                     continue;
                 }
@@ -6929,8 +7031,18 @@
             }
         }
 
-        cache.set(computedName, result);
+        cache.set(lookupName, result);
         return result;
+    };
+
+    /**
+     * Discards inferArrayRoot()'s memoized results. Must be called before each
+     * reactive-update pass (see flushReactiveChanges) — a computed's
+     * identity-preservingness can depend on its inputs, so a cached answer from
+     * an earlier pass can no longer be trusted once the data has changed.
+     */
+    Runtime.prototype.invalidateArrayRootCache = function() {
+        this.arrayRootCache.clear();
     };
 
     /**
@@ -7109,6 +7221,12 @@
      * @returns {void}
      */
     Runtime.prototype.handlePacEvent = function(event) {
+        // Sync the settled value first so msgProc sees it — MSG_INPUT_COMPLETE
+        // isn't in CANCELLABLE_MESSAGES, so msgProc can't veto this anyway.
+        if (event.message === MSG_INPUT_COMPLETE) {
+            this.handleDomInputComplete(event);
+        }
+
         // Call user's message handler (msgProc) before framework processes the event
         // This allows user code to intercept and handle messages first, Win32-style
         let preventDefault = false;
@@ -7162,8 +7280,7 @@
                 break;
 
             case MSG_INPUT_COMPLETE:
-                // Post-mutation input (input event - value is updated)
-                this.handleDomInputComplete(event);
+                // Already synced above, before msgProc ran — nothing left to do.
                 break;
 
             default: {
@@ -7630,9 +7747,9 @@
                 this.pendingChanges = [];
 
                 // inferArrayRoot()'s cache is only valid for the current data snapshot — a
-                // computed's identity-preservingness can depend on its inputs — so clear it
-                // before each pass rather than letting it persist across data changes.
-                this.arrayRootCache.clear();
+                // computed's identity-preservingness can depend on its inputs — so discard
+                // it before each pass rather than letting it persist across data changes.
+                this.invalidateArrayRootCache();
                 this.updateElementBindings();
                 this.updateTextInterpolations();
                 this.updateCommentConditionals();
@@ -7830,30 +7947,113 @@
         this.triggerWatcher(rootProperty, newParentObject, oldParentObject);
     };
 
+
     /**
-     * Handles foreach rebuilds triggered by a batch of reactive property changes
-     * flushed together (see flushReactiveChanges). A foreach element needs
-     * rebuilding when any change in the batch satisfies any of the following:
-     *   1. Its bound array is exactly the array path that changed, is nested
-     *      under it (e.g. `foreach: todos` when `todos` was mutated, or
-     *      `foreach: rows[1].cells` when `rows[1].cells[3]` changed), or is
-     *      an ancestor of it (e.g. `foreach: data.items` when `data` itself
-     *      was reassigned, replacing the array wholesale).
-     *   2. Its foreach expression is a computed property that depends on the
-     *      changed property (e.g. changing `filter` — or mutating `todos`,
-     *      which `filteredTodos` reads — rebuilds `foreach: filteredTodos`).
-     *   3. The changed property is used as a dynamic bracket key inside the
-     *      foreach expression (e.g. changing `region` rebuilds
-     *      `foreach: cities[country][region]`).
-     * Each matching element is rebuilt exactly once per batch, no matter how
-     * many changes or rules matched it — e.g. a computed foreach over an array
-     * that was itself directly mutated (rules 1 and 2 both match), or two
-     * unrelated changes in the same batch touching the same foreach.
-     * @param {Object[]} changes - The batch's queued changes (each a former
-     *   pac:change event's `detail`: {path, oldValue, newValue})
+     * Whether a bare `foreach: rows` binding's Rule-1 match is a leaf item
+     * mutation — a change that cannot affect array membership or order, so
+     * it doesn't need a destructive rebuild. A dot-nested path (e.g.
+     * `rows.selectedCount`) is a property set on the array object itself,
+     * not an item, so it's always a leaf mutation. A property nested inside
+     * an item (e.g. `todos[0].done`) is also a leaf mutation, since item
+     * bindings update independently. Replacing a whole item (e.g.
+     * `todos[0] = x`) is NOT a leaf mutation — the path ends right after the
+     * index, with nothing nested beneath it — so it still needs a rebuild.
+     *
+     * Only applies to a bare array identifier (excludes computed expressions,
+     * whose dependencies are unknown) with no nested `foreach` template
+     * (which relies on the outer rebuild to re-scan it).
+     * @param {Object} mappingData - The foreach element's mapping data.
+     * @param {string} pathString - The changed path (see Utils.pathArrayToString).
+     * @returns {boolean} True if this change is a leaf item mutation.
+     */
+    Runtime.prototype.isLeafItemMutation = function(mappingData, pathString) {
+        const isBareArrayIdentifier = /^[A-Za-z_$][\w$]*$/.test(mappingData.foreachExpr) && mappingData.foreachExpr === mappingData.sourceArray;
+
+        // Cached on mappingData: the template never changes after creation.
+        mappingData._hasNestedForeach ??= NESTED_FOREACH_RE.test(_expandPartialsInString(mappingData.template));
+
+        if (!isBareArrayIdentifier || mappingData._hasNestedForeach) {
+            return false;
+        }
+
+        const dotPrefix = mappingData.foreachExpr + '.';
+
+        if (pathString.startsWith(dotPrefix)) {
+            return true;
+        }
+
+        const indexPrefix = mappingData.foreachExpr + '[';
+
+        if (!pathString.startsWith(indexPrefix)) {
+            return false;
+        }
+
+        const closeBracketIndex = pathString.indexOf(']', indexPrefix.length);
+        return closeBracketIndex !== -1 && closeBracketIndex + 1 < pathString.length;
+    };
+
+    /**
+     * Classifies how a single reactive change relates to one foreach binding,
+     * applying all of rebuildForeachesForBatch's matching rules in one place:
+     *
+     * 1. The changed path matches, contains, or is nested within the
+     *    foreach array path (e.g. changing `data` affects `data.items`) —
+     *    reported via `directMatch`, already resolved by the caller.
+     * 2. A computed foreach expression depends on the changed property
+     *    (e.g. changing `filter` or `todos` affects `filteredTodos`).
+     * 3. A dynamic bracket key changes (e.g. `region` in
+     *    `foreach: cities[country][region]`).
+     *
+     * A Rule-1 match that's a leaf item mutation (see isLeafItemMutation)
+     * is still a match, but doesn't need a rebuild.
+     * @param {Object} mappingData - The foreach element's mapping data.
+     * @param {string} pathString - The changed path (see Utils.pathArrayToString).
+     * @param {string|null} changedProp - The sole top-level property that
+     *   changed, or null for a deeper path — Rules 2 and 3 only apply to a
+     *   single top-level property change.
+     * @param {Set<string>|null} dependents - Computed-dependency set for changedProp.
+     * @param {RegExp|null} bracketPattern - Matches changedProp used as a dynamic bracket key.
+     * @param {boolean} directMatch - Whether Rule 1 already matched this binding.
+     * @returns {{matched: boolean, needsRebuild: boolean}} Whether this
+     *   foreach is affected by the change, and if so, whether that requires
+     *   a destructive rebuild.
+     */
+    Runtime.prototype.classifyForeachChange = function(mappingData, pathString, changedProp, dependents, bracketPattern, directMatch) {
+        let computedMatch = false;
+        let bracketMatch = false;
+
+        if (changedProp) {
+            const expr = mappingData.foreachExpr;
+            const source = mappingData.sourceArray;
+
+            // Rule 2: foreach expression is a computed that reads changedProp.
+            computedMatch = dependents && (dependents.has(expr) || dependents.has(source));
+
+            // Rule 3: changedProp is used as a dynamic bracket key in the expression.
+            bracketMatch = bracketPattern.test(expr);
+        }
+
+        if (!directMatch && !computedMatch && !bracketMatch) {
+            return { matched: false, needsRebuild: false };
+        }
+
+        const needsRebuild = computedMatch || bracketMatch || (directMatch && !this.isLeafItemMutation(mappingData, pathString));
+
+        return { matched: true, needsRebuild };
+    };
+
+    /**
+     * Rebuilds foreach elements affected by a batch of reactive changes
+     * (see flushReactiveChanges), using classifyForeachChange to decide
+     * whether and how each foreach binding is affected by each change.
+     *
+     * Each affected foreach element is rebuilt at most once per batch,
+     * even when multiple changes or conditions match.
+     *
+     * @param {Object[]} changes - Queued changes ({path, oldValue, newValue}).
      */
     Runtime.prototype.rebuildForeachesForBatch = function(changes) {
-        // element -> { directMatch: boolean, previousArray, previousArraySet: boolean }
+        // element -> { directMatch: boolean, needsRebuild: boolean, previousArray, previousArraySet: boolean }
         const matched = new Map();
 
         for (const change of changes) {
@@ -7887,32 +8087,17 @@
                 // Rule 1: bound array path equals, is nested under, or is an
                 // ancestor of the changed path.
                 const directMatch = directMatches.has(element);
-
-                // Rules 2 and 3 only apply when a single top-level property
-                // changed (changedProp is null for deeper paths — see above).
-                let computedMatch = false;
-                let bracketMatch = false;
-
-                if (changedProp) {
-                    const expr = mappingData.foreachExpr;
-                    const source = mappingData.sourceArray;
-
-                    // Rule 2: foreach expression is a computed that reads changedProp.
-                    computedMatch = dependents && (dependents.has(expr) || dependents.has(source));
-
-                    // Rule 3: changedProp is used as a dynamic bracket key in the expression.
-                    bracketMatch = bracketPattern.test(expr);
-                }
+                const classification = this.classifyForeachChange(mappingData, pathString, changedProp, dependents, bracketPattern, directMatch);
 
                 // No rule matched — this foreach is unaffected by this change.
-                if (!directMatch && !computedMatch && !bracketMatch) {
+                if (!classification.matched) {
                     continue;
                 }
 
                 let info = matched.get(element);
 
                 if (!info) {
-                    info = { directMatch: false, previousArray: undefined, previousArraySet: false };
+                    info = { directMatch: false, needsRebuild: false, previousArray: undefined, previousArraySet: false };
                     matched.set(element, info);
                 }
 
@@ -7923,6 +8108,10 @@
                 // the batch is enough to prefer evaluateForeachArray.
                 if (directMatch) {
                     info.directMatch = true;
+                }
+
+                if (classification.needsRebuild) {
+                    info.needsRebuild = true;
                 }
 
                 // oldValue is only "this array before the change" when the
@@ -7938,8 +8127,14 @@
         }
 
         // Render each matched element exactly once, after the whole batch has
-        // been scanned.
+        // been scanned. Skips an element whose only matches were leaf item
+        // mutations on a plain array reference (see above) — nothing about
+        // what it renders could have changed.
         for (const [element, info] of matched) {
+            if (!info.needsRebuild) {
+                continue;
+            }
+
             const array = info.directMatch ? this.evaluateForeachArray(element) : this.getChangedForeachArray(element);
             this.renderForeach(element, array, info.previousArray);
         }
@@ -9213,7 +9408,7 @@
             // resolution, change-detection matching) see the same fresh value.
             // For filtered/sorted expressions the foreach may render a subset of a larger
             // array — fall back to the evaluated array itself when no root can be found.
-            const sourceRootName = this.inferArrayRoot(mappingData.foreachExpr);
+            const sourceRootName = this.inferArrayRoot(mappingData.foreachExpr, foreachElement);
             mappingData.sourceArray = sourceRootName;
             const sourceRootArray = sourceRootName && this.abstraction[sourceRootName];
             const sourceArray = Array.isArray(sourceRootArray) ? sourceRootArray : array;
@@ -9663,15 +9858,10 @@
             // Fetch the foreach expression and source array
             const { foreachExpr, sourceArray } = mappingData;
 
-            // A genuine descendant path always starts with base + '.' (property)
-            // or base + '[' (index) — see Utils.pathArrayToString.
-            const isDescendant = (base, candidate) =>
-                candidate === base || candidate.startsWith(base + '.') || candidate.startsWith(base + '[');
-
             // Matches if the changed path is the bound path, nested under it
             // (e.g. an item mutated), or an ancestor of it (e.g. its parent
             // object was reassigned, replacing the array).
-            const matches = (expr) => !!expr && (isDescendant(expr, arrayPath) || isDescendant(arrayPath, expr));
+            const matches = (expr) => !!expr && (Utils.isDescendantPath(expr, arrayPath) || Utils.isDescendantPath(arrayPath, expr));
 
             // Try the raw expressions first — no allocation needed
             if (matches(foreachExpr) || matches(sourceArray)) {
