@@ -189,6 +189,9 @@
             this.detectYAxis = this.detectYAxis.bind(this);
 
             this.detectAxisCallback = this.detectAxisCallback.bind(this);
+            this.startYAxisDetection = this.startYAxisDetection.bind(this);
+            this.onAxisMotion = this.onAxisMotion.bind(this);
+            this.onAxisTimeout = this.onAxisTimeout.bind(this);
         }
 
         initialize() {
@@ -240,67 +243,64 @@
             state.setStep('done');
         }
 
+        /**
+         * Listens for one deliberate tilt on the given axis. Only one axis is
+         * detected at a time, so the detection state lives on the instance.
+         * @param {'x'|'y'} axis
+         * @param {Function} onDone - Called once the axis polarity is known
+         * @param {Function} onTimeout - Called when no tilt arrives in time
+         */
         detectAxis(axis, onDone, onTimeout) {
-            const state = this;
+            this._axis = axis;
+            this._onAxisDone = onDone;
+            this._onAxisTimedOut = onTimeout;
 
-            const detectAxisHandlers = {
-                onTimeout() {
-                    detectAxisRuntime.cleanup();
-                    onTimeout();
-                }
-            };
+            window.addEventListener('devicemotion', this.onAxisMotion);
 
-            const detectAxisRuntime = {
-                handler(event) {
-                    const gravity = event.accelerationIncludingGravity;
+            this._axisTimer = setTimeout(this.onAxisTimeout, this._timeout);
+        }
 
-                    // Guard against null or incomplete events from some Android WebViews
-                    if (!gravity) {
-                        return;
-                    }
+        onAxisMotion(event) {
+            const gravity = event.accelerationIncludingGravity;
 
-                    const val = axis === 'x' ? gravity.x : gravity.y;
+            // Guard against null or incomplete events from some Android WebViews
+            if (!gravity) {
+                return;
+            }
 
-                    if (val == null || Math.abs(val) < state._threshold) {
-                        return;
-                    }
+            const val = this._axis === 'x' ? gravity.x : gravity.y;
 
-                    // First sample exceeding threshold determines polarity
-                    state._result[axis] = val > 0 ? 1 : -1;
+            if (val == null || Math.abs(val) < this._threshold) {
+                return;
+            }
 
-                    detectAxisRuntime.cleanup();
-                    onDone();
-                },
+            // First sample exceeding threshold determines polarity
+            this._result[this._axis] = val > 0 ? 1 : -1;
 
-                cleanup() {
-                    window.removeEventListener('devicemotion', detectAxisRuntime.handler);
-                    clearTimeout(timer);
-                }
-            };
+            this.stopAxisDetection();
+            this._onAxisDone();
+        }
 
-            let timer = null;
+        onAxisTimeout() {
+            this.stopAxisDetection();
+            this._onAxisTimedOut();
+        }
 
-            window.addEventListener('devicemotion', detectAxisRuntime.handler);
-
-            timer = setTimeout(detectAxisHandlers.onTimeout, state._timeout);
+        stopAxisDetection() {
+            window.removeEventListener('devicemotion', this.onAxisMotion);
+            clearTimeout(this._axisTimer);
         }
 
         detectYAxis() {
             const state = this;
 
-            const detectYAxisHandlers = {
-                onTimeout() {
-                    const onTimeoutHandlers = {
-                        detectAxisCallback() { state.setStep('timeout'); }
-                    };
-
-                    state.detectAxis('y', state.applyResult, onTimeoutHandlers.detectAxisCallback);
-                }
-            };
-
             state.setStep('tilt-y');
 
-            setTimeout(detectYAxisHandlers.onTimeout, 1000);
+            setTimeout(state.startYAxisDetection, 1000);
+        }
+
+        startYAxisDetection() {
+            this.detectAxis('y', this.applyResult, this.detectAxisCallback);
         }
 
         detectAxisCallback() {
@@ -316,17 +316,13 @@
          * @param {*} value
          */
         broadcast(prop, value) {
-            const broadcastHandlers = {
-                visitItem(context) {
-                    context.abstraction[prop] = value;
-                }
-            };
-
             if (!window.PACRegistry || !window.PACRegistry.components) {
                 return;
             }
 
-            window.PACRegistry.components.forEach(broadcastHandlers.visitItem);
+            for (const context of window.PACRegistry.components.values()) {
+                context.abstraction[prop] = value;
+            }
         },
 
         /**
@@ -334,17 +330,13 @@
          * @param {object} props
          */
         broadcastAll(props) {
-            const broadcastAllHandlers = {
-                visitItem(context) {
-                    Object.assign(context.abstraction, props);
-                }
-            };
-
             if (!window.PACRegistry || !window.PACRegistry.components) {
                 return;
             }
 
-            window.PACRegistry.components.forEach(broadcastAllHandlers.visitItem);
+            for (const context of window.PACRegistry.components.values()) {
+                Object.assign(context.abstraction, props);
+            }
         },
 
         /**
@@ -353,19 +345,21 @@
          * Guards against double-registration.
          */
         attachListener() {
-            const attachListenerHandlers = {
-                onDevicemotion(event) {
-                    return new MotionSample(this, event).initialize();
-                }
-            };
-
             if (_listenerAttached) {
                 return;
             }
 
             _listenerAttached = true;
 
-            window.addEventListener('devicemotion', attachListenerHandlers.onDevicemotion);
+            window.addEventListener('devicemotion', pluginRuntime.onDeviceMotion);
+        },
+
+        /**
+         * devicemotion listener: processes one sensor sample.
+         * @param {DeviceMotionEvent} event
+         */
+        onDeviceMotion(event) {
+            return new MotionSample(window, event).initialize();
         }
     };
 
@@ -630,11 +624,7 @@
     if (typeof module !== 'undefined' && module.exports) {
         module.exports = { wakaMotion };
     } else if (typeof define === 'function' && define.amd) {
-        const wakamotionHandlers = {
-            defineCallback() { return { wakaMotion }; }
-        };
-
-        define(wakamotionHandlers.defineCallback);
+        define({ wakaMotion });
     } else if (typeof window !== 'undefined') {
         window.wakaMotion = wakaMotion;
     }

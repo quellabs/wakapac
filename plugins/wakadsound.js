@@ -76,6 +76,129 @@
 
 (function() {
     'use strict';
+
+    /**
+     * Forwards the media events of one stream's Audio element to the stream's
+     * owner. A fresh instance is attached after every internal element reload.
+     */
+    class StreamElementEvents {
+        constructor(stream) {
+            this._stream = stream;
+            this._el = stream._el;
+
+            // Track stall state so MSG_STREAM_READY is only sent after an actual stall
+            this._stalled = false;
+
+            this.onEnded = this.onEnded.bind(this);
+            this.onMediaError = this.onMediaError.bind(this);
+            this.onStalled = this.onStalled.bind(this);
+            this.onUnstalled = this.onUnstalled.bind(this);
+        }
+
+        attach() {
+            const el = this._el;
+
+            // Natural end — notify owner but do not free; handle remains valid
+            el.addEventListener('ended', this.onEnded);
+
+            // Mid-playback network or decode failure
+            el.addEventListener('error', this.onMediaError);
+            el.addEventListener('abort', this.onMediaError);
+
+            el.addEventListener('stalled', this.onStalled);
+
+            // Both 'playing' and 'canplay' can indicate recovery from a stall
+            el.addEventListener('playing', this.onUnstalled);
+            el.addEventListener('canplay', this.onUnstalled);
+        }
+
+        onEnded() {
+            if (!this._stream._type) {
+                return;
+            }
+
+            pluginRuntime._sendToOwner(this._stream, MSG_STREAM_STOPPED, 0, 0, { handle: this._stream });
+        }
+
+        onMediaError() {
+            if (!this._stream._type) {
+                return;
+            }
+
+            // Clear pending flag
+            this._stream._pending = false;
+
+            // Send error event to handle owner
+            pluginRuntime._sendToOwner(this._stream, MSG_STREAM_ERROR, 0, 0, { handle: this._stream, error: this._el.error });
+        }
+
+        onStalled() {
+            if (!this._stream._type) {
+                return;
+            }
+
+            // Set stalled flag
+            this._stalled = true;
+
+            // Send buffering event to handle owner
+            pluginRuntime._sendToOwner(this._stream, MSG_STREAM_BUFFERING, 0, 0, { handle: this._stream });
+        }
+
+        onUnstalled() {
+            if (!this._stream._type || !this._stalled) {
+                return;
+            }
+
+            // Clear stalled flag
+            this._stalled = false;
+
+            // Send ready event to handle owner
+            pluginRuntime._sendToOwner(this._stream, MSG_STREAM_READY, 0, 0, { handle: this._stream });
+        }
+    }
+
+    /** Runs the animation-frame loop that feeds analyser data to a callback. */
+    class AnalyserLoop {
+        constructor(node, data, callback) {
+            this._node = node;
+            this._data = data;
+            this._callback = callback;
+            this._rafId = null;
+            this._stopped = false;
+
+            this.tick = this.tick.bind(this);
+            this.stop = this.stop.bind(this);
+        }
+
+        start() {
+            this._rafId = requestAnimationFrame(this.tick);
+        }
+
+        tick() {
+            if (this._stopped) {
+                return;
+            }
+
+            // Schedule next frame before doing work so timing stays consistent
+            this._rafId = requestAnimationFrame(this.tick);
+
+            // Skip data collection while suspended — avoids flat-line
+            // waveforms being delivered to the callback during silence.
+            if (_ctx.state !== 'running') {
+                return;
+            }
+
+            // Reuse the same Uint8Array to avoid GC pressure at 60fps
+            this._node.getByteTimeDomainData(this._data);
+            this._callback(this._data);
+        }
+
+        stop() {
+            this._stopped = true;
+            cancelAnimationFrame(this._rafId);
+        }
+    }
+
     const pluginRuntime = {
         createBufferHandle(audioBuffer, options) {
             const positional = !!options.positional;
@@ -155,46 +278,38 @@
          * @returns {string|null}
          */
         _findOwner(handle) {
-            const findOwnerHandlers = {
-                visitItem(context, pacId) {
-                    const visitItemHandlers = {
-                        someCallback(v) {
-                            const unwrapped = typeof v?.unwrap === 'function' ? v.unwrap() : v;
-                            return unwrapped === handle;
-                        }
-                    };
-
-                    // Stop as soon as we have a match — forEach has no early exit
-                    if (owner) {
-                        return;
-                    }
-
-                    const abstraction = context.abstraction;
-
-                    if (!abstraction) {
-                        return;
-                    }
-
-                    // Values read from the abstraction proxy may themselves be reactive
-                    // proxies wrapping the raw handle. Unwrap via .unwrap() — a method
-                    // injected by wakapac.js into every reactive proxy via proxyGetHandler.
-                    const found = Object.values(abstraction).some(visitItemHandlers.someCallback.bind(this));
-
-                    if (found) {
-                        owner = pacId;
-                    }
-                }
-            };
-
             if (!_pac || !window.PACRegistry) {
                 return null;
             }
 
-            let owner = null;
+            for (const [pacId, context] of window.PACRegistry.components) {
+                if (context.abstraction && pluginRuntime._holdsHandle(context.abstraction, handle)) {
+                    return pacId;
+                }
+            }
 
-            window.PACRegistry.components.forEach(findOwnerHandlers.visitItem.bind(this));
+            return null;
+        },
 
-            return owner;
+        /**
+         * Checks whether any top-level value of an abstraction is the handle.
+         * @param {Object} abstraction
+         * @param {Object} handle  Buffer or stream handle
+         * @returns {boolean}
+         */
+        _holdsHandle(abstraction, handle) {
+            for (const value of Object.values(abstraction)) {
+                // Values read from the abstraction proxy may themselves be reactive
+                // proxies wrapping the raw handle. Unwrap via .unwrap() — a method
+                // injected by wakapac.js into every reactive proxy via proxyGetHandler.
+                const unwrapped = typeof value?.unwrap === 'function' ? value.unwrap() : value;
+
+                if (unwrapped === handle) {
+                    return true;
+                }
+            }
+
+            return false;
         },
 
         /**
@@ -225,23 +340,12 @@
          * @param {Object} buf
          */
         _startBuffer(buf) {
-            const startBufferHandlers = {
-                onended() {
-                    if (buf._source === source) {
-                        buf._source = null;
-                        buf._playing = false;
-
-                        pluginRuntime._sendToOwner(buf, MSG_BUFFER_STOPPED, 0, 0, { handle: buf });
-                    }
-                }
-            };
-
             // AudioBufferSourceNode is single-use — create a fresh one for every play
             const source = _ctx.createBufferSource();
             source.buffer = buf._audioBuffer;
 
             // When the sound ends naturally, mark it stopped and release the node.
-            source.onended = startBufferHandlers.onended;
+            source.onended = pluginRuntime._onBufferEnded.bind(pluginRuntime, buf, source);
 
             // Wire: source → gainNode → panNode|pannerNode → masterGain → destination
             source.connect(buf._gainNode);
@@ -251,6 +355,23 @@
             source.start(0);
 
             pluginRuntime._sendToOwner(buf, MSG_BUFFER_STARTED, 0, 0, { handle: buf });
+        },
+
+        /**
+         * Marks a buffer stopped when its source node ends naturally. Ignored when
+         * the buffer has since moved on to a newer source node.
+         * @param {Object} buf
+         * @param {AudioBufferSourceNode} source - The node that ended
+         */
+        _onBufferEnded(buf, source) {
+            if (buf._source !== source) {
+                return;
+            }
+
+            buf._source = null;
+            buf._playing = false;
+
+            pluginRuntime._sendToOwner(buf, MSG_BUFFER_STOPPED, 0, 0, { handle: buf });
         },
 
         /**
@@ -290,11 +411,7 @@
             // Resume first if the context was suspended by the browser's autoplay policy,
             // then start once the promise resolves.
             if (_ctx.state === 'suspended') {
-                const playBufferHandlers = {
-                    onResolved() { return pluginRuntime._startBuffer(buf); }
-                };
-
-                _ctx.resume().then(playBufferHandlers.onResolved.bind(this));
+                _ctx.resume().then(pluginRuntime._startBuffer.bind(pluginRuntime, buf));
             } else {
                 pluginRuntime._startBuffer(buf);
             }
@@ -331,73 +448,31 @@
          * @param {Object} stream
          */
         _wireStreamEl(stream) {
-            const wireStreamElHandlers = {
-                _onUnstalled() {
-                    if (!stream._type || !_stalled) {
-                        return;
-                    }
+            new StreamElementEvents(stream).attach();
+        },
 
-                    // Clear stalled flag
-                    _stalled = false;
+        /**
+         * Loads an Audio element from a URL.
+         * @param {HTMLAudioElement} el
+         * @param {string} url
+         * @returns {Promise<boolean>} Resolves true on canplay, false on error
+         */
+        _loadAudioElement(el, url) {
+            return new Promise(pluginRuntime._startAudioLoad.bind(pluginRuntime, el, url));
+        },
 
-                    // Send ready event to handle owner
-                    pluginRuntime._sendToOwner(stream, MSG_STREAM_READY, 0, 0, { handle: stream });
-                },
-
-                onStalled() {
-                    if (!stream._type) {
-                        return;
-                    }
-
-                    // Set stalled flag
-                    _stalled = true;
-
-                    // Send buffering event to handle owner
-                    pluginRuntime._sendToOwner(stream, MSG_STREAM_BUFFERING, 0, 0, { handle: stream });
-                },
-
-                _onMediaError() {
-                    if (!stream._type) {
-                        return;
-                    }
-
-                    // Clear pending flag
-                    stream._pending = false;
-
-                    // Send error event to handle owner
-                    pluginRuntime._sendToOwner(stream, MSG_STREAM_ERROR, 0, 0, { handle: stream, error: el.error });
-                },
-
-                onEnded() {
-                    if (!stream._type) {
-                        return;
-                    }
-
-                    pluginRuntime._sendToOwner(stream, MSG_STREAM_STOPPED, 0, 0, { handle: stream });
-                }
-            };
-
-            const el = stream._el;
-
-            // Natural end — notify owner but do not free; handle remains valid
-            el.addEventListener('ended', wireStreamElHandlers.onEnded.bind(this));
-
-            // Mid-playback network or decode failure
-            const _onMediaError = wireStreamElHandlers._onMediaError.bind(this);
-
-            el.addEventListener('error', _onMediaError);
-            el.addEventListener('abort', _onMediaError);
-
-            // Track stall state so MSG_STREAM_READY is only sent after an actual stall
-            let _stalled = false;
-
-            el.addEventListener('stalled', wireStreamElHandlers.onStalled.bind(this));
-
-            // Both 'playing' and 'canplay' can indicate recovery from a stall
-            const _onUnstalled = wireStreamElHandlers._onUnstalled.bind(this);
-
-            el.addEventListener('playing', _onUnstalled);
-            el.addEventListener('canplay', _onUnstalled);
+        /**
+         * Promise executor for _loadAudioElement(): resolves on the element's
+         * first canplay (true) or error (false), then starts loading.
+         * @param {HTMLAudioElement} el
+         * @param {string} url
+         * @param {Function} resolve
+         */
+        _startAudioLoad(el, url, resolve) {
+            el.addEventListener('canplay', resolve.bind(null, true), { once: true });
+            el.addEventListener('error', resolve.bind(null, false), { once: true });
+            el.src = url;
+            el.load();
         },
 
         /**
@@ -407,40 +482,7 @@
          * @param {Object} stream
          * @returns {Promise<boolean>}
          */
-        _reloadStreamEl(stream) {
-            const reloadStreamElHandlers = {
-                onResolved(ok) {
-                    if (!ok) {
-                        return false;
-                    }
-
-                    // Wire new element into the existing gain node
-                    const source = _ctx.createMediaElementSource(el);
-                    source.connect(stream._gainNode);
-
-                    stream._el = el;
-                    stream._source = source;
-                    stream._connected = true;
-
-                    // Attach events to the new element
-                    pluginRuntime._wireStreamEl(stream);
-                    return true;
-                },
-
-                execute(resolve) {
-                    const executeHandlers = {
-                        onCanplay() { return resolve(true); },
-
-                        onError() { return resolve(false); }
-                    };
-
-                    el.addEventListener('canplay', executeHandlers.onCanplay.bind(this), { once: true });
-                    el.addEventListener('error', executeHandlers.onError.bind(this), { once: true });
-                    el.src = stream._url;
-                    el.load();
-                }
-            };
-
+        async _reloadStreamEl(stream) {
             // Tear down the old element so its listeners are released promptly.
             // Setting src='' and calling load() aborts any pending network activity,
             // and disconnecting the source node removes it from the audio graph.
@@ -473,7 +515,23 @@
             el.volume = 0;  // start silent; _playStream ramps up after play() resolves
 
             // Wait for enough data to begin playback before resolving
-            return new Promise(reloadStreamElHandlers.execute.bind(this)).then(reloadStreamElHandlers.onResolved.bind(this));
+            const ok = await pluginRuntime._loadAudioElement(el, stream._url);
+
+            if (!ok) {
+                return false;
+            }
+
+            // Wire new element into the existing gain node
+            const source = _ctx.createMediaElementSource(el);
+            source.connect(stream._gainNode);
+
+            stream._el = el;
+            stream._source = source;
+            stream._connected = true;
+
+            // Attach events to the new element
+            pluginRuntime._wireStreamEl(stream);
+            return true;
         },
 
         /**
@@ -484,45 +542,56 @@
          * @param {Object} stream
          */
         _playStream(stream) {
-            const playStreamHandlers = {
-                onSettled() {
-                    stream._pending = false;
-                },
-
-                onResolved(ok) {
-                    const onResolvedHandlers = {
-                        onResolved() {
-                            // Raise volume to full now that the element is confirmed playing
-                            stream._el.volume = 1;
-
-                            // Send started event to handle owner
-                            pluginRuntime._sendToOwner(stream, MSG_STREAM_STARTED, 0, 0, { handle: stream });
-                        },
-
-                        onRejected() {}
-                    };
-
-                    if (!ok) {
-                        return;
-                    }
-
-                    // el.volume is 0 from _reloadStreamEl — first frames are silent
-                    return stream._el.play().then(onResolvedHandlers.onResolved.bind(this)).catch(onResolvedHandlers.onRejected.bind(this));
-                },
-
-                reloadStream() { return pluginRuntime._reloadStreamEl(stream); }
-            };
-
             if (stream._pending || !stream._el.paused) {
                 return;
             }
 
             stream._pending = true;
 
-            // Resume the AudioContext first if it was suspended by autoplay policy
-            const resume = _ctx.state === 'suspended' ? _ctx.resume() : Promise.resolve();
+            pluginRuntime._reloadAndPlayStream(stream);
+        },
 
-            resume.then(playStreamHandlers.reloadStream.bind(this)).then(playStreamHandlers.onResolved.bind(this)).finally(playStreamHandlers.onSettled.bind(this));
+        /**
+         * Reloads a stream's element and starts it, clearing _pending when done.
+         * @param {Object} stream
+         * @returns {Promise<void>}
+         */
+        async _reloadAndPlayStream(stream) {
+            try {
+                // Resume the AudioContext first if it was suspended by autoplay policy
+                await (_ctx.state === 'suspended' ? _ctx.resume() : Promise.resolve());
+
+                const ok = await pluginRuntime._reloadStreamEl(stream);
+
+                if (!ok) {
+                    return;
+                }
+
+                await pluginRuntime._startStreamEl(stream);
+            } finally {
+                stream._pending = false;
+            }
+        },
+
+        /**
+         * Plays the freshly loaded element and raises its volume once playing.
+         * A rejected play() (e.g. autoplay policy) is ignored.
+         * @param {Object} stream
+         * @returns {Promise<void>}
+         */
+        async _startStreamEl(stream) {
+            try {
+                // el.volume is 0 from _reloadStreamEl — first frames are silent
+                await stream._el.play();
+
+                // Raise volume to full now that the element is confirmed playing
+                stream._el.volume = 1;
+
+                // Send started event to handle owner
+                pluginRuntime._sendToOwner(stream, MSG_STREAM_STARTED, 0, 0, { handle: stream });
+            } catch (_) {
+                // play() was rejected — the stream stays stopped
+            }
         },
 
         /**
@@ -823,21 +892,6 @@
          * @returns {Promise<Object|null>}  Stream handle, or null on failure
          */
         async loadStream(url, options = {}) {
-            const loadStreamHandlers = {
-                execute(resolve) {
-                    const executeHandlers = {
-                        onError() { return resolve(false); },
-
-                        onCanplay() { return resolve(true); }
-                    };
-
-                    el.addEventListener('canplay', executeHandlers.onCanplay.bind(this), { once: true });
-                    el.addEventListener('error', executeHandlers.onError.bind(this), { once: true });
-                    el.src = url;
-                    el.load();
-                }
-            };
-
             if (!url) {
                 console.warn('WakaDSound.loadStream: url is required');
                 return null;
@@ -857,7 +911,7 @@
 
             // canplay fires as soon as the browser has enough data to begin playback,
             // without waiting for the full file — sufficient for streaming use cases.
-            const loadResult = await new Promise(loadStreamHandlers.execute.bind(this));
+            const loadResult = await pluginRuntime._loadAudioElement(el, url);
 
             if (!loadResult) {
                 if (_pac) {
@@ -1141,34 +1195,6 @@
          * @returns {Object|null}  Analyser handle, or null if context unavailable
          */
         createAnalyser(callback, options = {}) {
-            const createAnalyserHandlers = {
-                _stop() {
-                    stopped = true;
-                    cancelAnimationFrame(rafId);
-                }
-            };
-
-            const createAnalyserRuntime = {
-                tick() {
-                    if (stopped) {
-                        return;
-                    }
-
-                    // Schedule next frame before doing work so timing stays consistent
-                    rafId = requestAnimationFrame(createAnalyserRuntime.tick);
-
-                    // Skip data collection while suspended — avoids flat-line
-                    // waveforms being delivered to the callback during silence.
-                    if (_ctx.state !== 'running') {
-                        return;
-                    }
-
-                    // Reuse the same Uint8Array to avoid GC pressure at 60fps
-                    node.getByteTimeDomainData(data);
-                    callback(data);
-                }
-            };
-
             if (typeof callback !== 'function') {
                 console.warn('WakaDSound.createAnalyser: callback is required');
                 return null;
@@ -1187,8 +1213,7 @@
 
             // Pre-allocate the data buffer — reused each frame to avoid GC pressure
             const data = new Uint8Array(node.frequencyBinCount);
-            let rafId = null;
-            let stopped = false;
+            const loop = new AnalyserLoop(node, data, callback);
 
             const handle = {
                 _type    : 'analyser',
@@ -1197,10 +1222,10 @@
                 _data    : data
             };
 
-            rafId = requestAnimationFrame(createAnalyserRuntime.tick);
+            loop.start();
 
             // Expose stop so destroyAnalyser can cancel the RAF loop
-            handle._stop = createAnalyserHandlers._stop.bind(this);
+            handle._stop = loop.stop;
 
             return handle;
         },

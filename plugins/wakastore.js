@@ -88,18 +88,6 @@
         onStoreChanged(event) {
             const state = this;
 
-            const onStoreChangedHandlers = {
-                visitItem({ key, container }) {
-                    container.dispatchEvent(new CustomEvent('pac:change', {
-                        detail: {
-                            path    : [key].concat(path),
-                            oldValue: oldValue,
-                            newValue: newValue
-                        }
-                    }));
-                }
-            };
-
             const { storeId, path, oldValue, newValue } = event.detail;
 
             // Do nothing if the value did not change
@@ -115,7 +103,15 @@
             }
 
             // Notify all subscribers
-            subscribers.forEach(onStoreChangedHandlers.visitItem);
+            for (const { key, container } of subscribers.values()) {
+                container.dispatchEvent(new CustomEvent('pac:change', {
+                    detail: {
+                        path    : [key].concat(path),
+                        oldValue: oldValue,
+                        newValue: newValue
+                    }
+                }));
+            }
         }
 
         createDescriptor() {
@@ -161,17 +157,13 @@
                  * @param {string} pacId
                  */
                 onComponentDestroyed(pacId) {
-                    const onComponentDestroyedHandlers = {
-                        visitItem(subscribers, storeId) {
-                            subscribers.delete(pacId);
+                    for (const [storeId, subscribers] of state._registry) {
+                        subscribers.delete(pacId);
 
-                            if (subscribers.size === 0) {
-                                state._registry.delete(storeId);
-                            }
+                        if (subscribers.size === 0) {
+                            state._registry.delete(storeId);
                         }
-                    };
-
-                    state._registry.forEach(onComponentDestroyedHandlers.visitItem);
+                    }
                 }
             };
         }
@@ -208,6 +200,10 @@
             this.save = this.save.bind(this);
 
             this.clearPersist = this.clearPersist.bind(this);
+
+            this.onAutoSaveStoreChanged = this.onAutoSaveStoreChanged.bind(this);
+            this.flushAutoSave = this.flushAutoSave.bind(this);
+            this.onSocketOpen = this.onSocketOpen.bind(this);
         }
 
         initialize() {
@@ -298,16 +294,7 @@
 
                     // Intercept mutating array methods
                     if (Array.isArray(target) && typeof val === 'function' && MUTATING_METHODS.includes(prop)) {
-                        const getHandlers = {
-                            mutateArray() {
-                                const oldArray = target.slice();
-                                const result = Array.prototype[prop].apply(target, arguments);
-                                state.notify(currentPath, oldArray, target);
-                                return result;
-                            }
-                        };
-
-                        return getHandlers.mutateArray;
+                        return state.mutateArray.bind(state, target, prop, currentPath);
                     }
 
                     // Lazily wrap nested objects/arrays
@@ -364,6 +351,22 @@
 
             state._proxyCache.set(obj, proxy);
             return proxy;
+        }
+
+        /**
+         * Runs a mutating array method on the raw array and notifies once.
+         * Bound per array, method and path by the proxy's get trap.
+         * @param {Array} target - The raw array
+         * @param {string} methodName - Mutating Array.prototype method name
+         * @param {Array} path - Path of the array within the store
+         * @param {...*} args - Arguments for the array method
+         * @returns {*} The array method's result
+         */
+        mutateArray(target, methodName, path, ...args) {
+            const oldArray = target.slice();
+            const result = Array.prototype[methodName].apply(target, args);
+            this.notify(path, oldArray, target);
+            return result;
         }
 
         localStorageOp(op, key, value) {
@@ -541,28 +544,7 @@
 
             // Debounced autoSave: one localStorage write per mutation batch.
             if (session._autoSave) {
-                const initializePersistenceHandlers = {
-                    onStoreChanged(event) {
-                        const handleHandlers = {
-                            onTimeout() {
-                                session._autoSaveTimer = null;
-                                session._proxy.save();
-                            }
-                        };
-
-                        if (event.detail.storeId !== session._storeId) {
-                            return;
-                        }
-
-                        if (session._autoSaveTimer !== null) {
-                            clearTimeout(session._autoSaveTimer);
-                        }
-
-                        session._autoSaveTimer = setTimeout(handleHandlers.onTimeout, 0);
-                    }
-                };
-
-                session._autoSaveListener = initializePersistenceHandlers.onStoreChanged;
+                session._autoSaveListener = session.onAutoSaveStoreChanged;
 
                 document.addEventListener(STORE_CHANGED_EVENT, session._autoSaveListener);
             }
@@ -573,6 +555,27 @@
             if (session._persistKey && session._autoLoad) {
                 session._proxy.load();
             }
+        }
+
+        /**
+         * autoSave listener: debounces a save after any change to this store.
+         * @param {CustomEvent} event - pac:store-changed event
+         */
+        onAutoSaveStoreChanged(event) {
+            if (event.detail.storeId !== this._storeId) {
+                return;
+            }
+
+            if (this._autoSaveTimer !== null) {
+                clearTimeout(this._autoSaveTimer);
+            }
+
+            this._autoSaveTimer = setTimeout(this.flushAutoSave, 0);
+        }
+
+        flushAutoSave() {
+            this._autoSaveTimer = null;
+            this._proxy.save();
         }
 
         installPersistenceMethods() {
@@ -712,91 +715,15 @@
         poll(url, opts) {
             const state = this;
 
-            const valueRuntimeMethods = {
-                /**
-                 * Merges a response into the store.
-                 * @param {Object} response - Parsed response body
-                 */
-                applyResponse(response) {
-                    if (merge) {
-                        merge.call(state._proxy, response);
-                        return;
-                    }
-
-                    // Default: shallow-merge onto the proxy, firing pac:store-changed per key.
-                    if (response && typeof response === 'object' && !Array.isArray(response)) {
-                        Object.assign(state._proxy, response);
-                    } else {
-                        console.warn('wakaStore poll: default merge expects a plain object, got', typeof response, '— supply a merge callback for non-object responses');
-                    }
-                },
-
-                /**
-                 * Schedules the next poll via setTimeout.
-                 * Skips the fetch when the tab is hidden; reschedules in .finally()
-                 * so errors don't break the loop.
-                 */
-                schedulePoll() {
-                    const schedulePollHandlers = {
-                        onTimeout() {
-                            const onTimeoutHandlers = {
-                                onSettled() {
-                                    // Guard against stopPoll() racing with .finally().
-                                    if (state._pollActive) {
-                                        valueRuntimeMethods.schedulePoll();
-                                    }
-                                },
-
-                                onRejected(error) {
-                                    if (onError) {
-                                        try { onError(error); } catch(_e) { /* swallow */ }
-                                    } else {
-                                        console.error('wakaStore poll error:', error);
-                                    }
-                                },
-
-                                onResolved(response) {
-                                    // stopPoll() may have fired while the request was in flight.
-                                    if (state._pollActive) {
-                                        valueRuntimeMethods.applyResponse(response);
-                                    }
-                                }
-                            };
-
-                            if (!state._pollActive) {
-                                return;
-                            }
-
-                            // Skip fetch when tab is hidden; reschedule to catch the next interval.
-                            if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
-                                valueRuntimeMethods.schedulePoll();
-                                return;
-                            }
-
-                            pluginRuntime.doFetch(url, fetchOptions)
-                                .then(onTimeoutHandlers.onResolved)
-                                .catch(onTimeoutHandlers.onRejected)
-                                .finally(onTimeoutHandlers.onSettled);
-                        }
-                    };
-
-                    // Guard: stopPoll() may have fired between request end and this call.
-                    if (!state._pollActive) {
-                        return;
-                    }
-
-                    // Recursive setTimeout: next poll starts only after current request settles,
-                    // preventing pile-up on slow servers and avoiding setInterval drift.
-                    state._pollTimer = setTimeout(schedulePollHandlers.onTimeout, interval);
-                }
-            };
-
             opts = opts || {};
 
-            const interval = Math.max(0, opts.interval !== undefined ? opts.interval : 5000);
-            const merge = typeof opts.merge === 'function' ? opts.merge : null;
-            const onError = typeof opts.onError === 'function' ? opts.onError : null;
-            const fetchOptions = opts.fetchOptions || {};
+            const pollConfig = {
+                url         : url,
+                interval    : Math.max(0, opts.interval !== undefined ? opts.interval : 5000),
+                merge       : typeof opts.merge === 'function' ? opts.merge : null,
+                onError     : typeof opts.onError === 'function' ? opts.onError : null,
+                fetchOptions: opts.fetchOptions || {}
+            };
 
             // Calling poll() while already polling replaces the active poll.
             if (state._pollActive) {
@@ -805,141 +732,100 @@
 
             state._pollActive = true;
 
-            valueRuntimeMethods.schedulePoll();
+            state.schedulePoll(pollConfig);
+        }
+
+        /**
+         * Schedules the next poll via setTimeout.
+         * @param {Object} pollConfig - Settings of the poll() call that started the loop
+         */
+        schedulePoll(pollConfig) {
+            // Guard: stopPoll() may have fired between request end and this call.
+            if (!this._pollActive) {
+                return;
+            }
+
+            // Recursive setTimeout: next poll starts only after current request settles,
+            // preventing pile-up on slow servers and avoiding setInterval drift.
+            this._pollTimer = setTimeout(this.runPoll.bind(this, pollConfig), pollConfig.interval);
+        }
+
+        /**
+         * Runs one poll request. Skips the fetch when the tab is hidden;
+         * reschedules in .finally() so errors don't break the loop.
+         * @param {Object} pollConfig
+         */
+        runPoll(pollConfig) {
+            if (!this._pollActive) {
+                return;
+            }
+
+            // Skip fetch when tab is hidden; reschedule to catch the next interval.
+            if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+                this.schedulePoll(pollConfig);
+                return;
+            }
+
+            pluginRuntime.doFetch(pollConfig.url, pollConfig.fetchOptions)
+                .then(this.onPollResponse.bind(this, pollConfig))
+                .catch(this.onPollError.bind(this, pollConfig))
+                .finally(this.onPollSettled.bind(this, pollConfig));
+        }
+
+        /**
+         * Merges a poll response into the store.
+         * @param {Object} pollConfig
+         * @param {Object} response - Parsed response body
+         */
+        onPollResponse(pollConfig, response) {
+            // stopPoll() may have fired while the request was in flight.
+            if (!this._pollActive) {
+                return;
+            }
+
+            if (pollConfig.merge) {
+                pollConfig.merge.call(this._proxy, response);
+                return;
+            }
+
+            // Default: shallow-merge onto the proxy, firing pac:store-changed per key.
+            if (response && typeof response === 'object' && !Array.isArray(response)) {
+                Object.assign(this._proxy, response);
+            } else {
+                console.warn('wakaStore poll: default merge expects a plain object, got', typeof response, '— supply a merge callback for non-object responses');
+            }
+        }
+
+        onPollError(pollConfig, error) {
+            if (pollConfig.onError) {
+                try { pollConfig.onError(error); } catch(_e) { /* swallow */ }
+            } else {
+                console.error('wakaStore poll error:', error);
+            }
+        }
+
+        onPollSettled(pollConfig) {
+            // Guard against stopPoll() racing with .finally().
+            if (this._pollActive) {
+                this.schedulePoll(pollConfig);
+            }
         }
 
         connect(url, opts) {
             const state = this;
 
-            const valueRuntime = {
-                /** Exponential backoff: base * 2^attempt, capped at max. */
-                backoffDelay() {
-                    return Math.min(reconnectDelay * Math.pow(2, state._wsAttempt), reconnectDelayMax);
-                },
-
-                /** Creates and wires a new WebSocket. Called on connect and each reconnect. */
-                openSocket() {
-                    const openSocketHandlers = {
-                        onclose(event) {
-                            state._ws = null;
-
-                            if (!state._wsActive) {
-                                return;
-                            }
-
-                            // onClose returning false vetoes reconnect for this event.
-                            if (onClose) {
-                                let result;
-                                try { result = onClose(event); } catch (_e) { /* swallow */ }
-                                if (result === false) {
-                                    state._wsActive = false;
-                                    return;
-                                }
-                            }
-
-                            valueRuntime.scheduleReconnect();
-                        },
-
-                        onerror(event) {
-                            if (onError) {
-                                try { onError(event); } catch (_e) { /* swallow */ }
-                            } else {
-                                console.error('wakaStore WebSocket error:', event);
-                            }
-                            // onerror is always followed by onclose; reconnect logic lives there.
-                        },
-
-                        onmessage(event) {
-                            if (!state._wsActive) {
-                                return;
-                            }
-
-                            let data;
-
-                            try {
-                                data = JSON.parse(event.data);
-                            } catch (_e) {
-                                console.error('wakaStore: received non-JSON message, ignoring', event.data);
-                                return;
-                            }
-
-                            if (merge) {
-                                merge.call(state._proxy, data);
-                            } else {
-                                // Default: shallow-merge onto the store — same convention as poll().
-                                if (data && typeof data === 'object' && !Array.isArray(data)) {
-                                    Object.assign(state._proxy, data);
-                                } else {
-                                    console.warn('wakaStore: default merge expects a plain object, got', typeof data, '— supply a merge callback for non-object messages');
-                                }
-                            }
-                        },
-
-                        onopen() {
-                            // Reset backoff so the next reconnect starts from the base delay.
-                            state._wsAttempt = 0;
-                        }
-                    };
-
-                    // Guard: disconnect() may have fired during a backoff delay.
-                    if (!state._wsActive) {
-                        return;
-                    }
-
-                    try {
-                        state._ws = protocols !== undefined
-                            ? new WebSocket(url, protocols)
-                            : new WebSocket(url);
-                    } catch (e) {
-                        // Constructor throws synchronously on invalid URLs.
-                        if (onError) {
-                            try { onError(e); } catch (_e) { /* swallow */ }
-                        } else {
-                            console.error('wakaStore connect error:', e);
-                        }
-
-                        valueRuntime.scheduleReconnect();
-                        return;
-                    }
-
-                    state._ws.onopen = openSocketHandlers.onopen;
-
-                    state._ws.onmessage = openSocketHandlers.onmessage;
-
-                    state._ws.onerror = openSocketHandlers.onerror;
-
-                    state._ws.onclose = openSocketHandlers.onclose;
-                },
-
-                /** Schedules the next reconnect after the backoff delay. */
-                scheduleReconnect() {
-                    const scheduleReconnectHandlers = {
-                        onTimeout() {
-                            state._wsReconnectTimer = null;
-                            valueRuntime.openSocket();
-                        }
-                    };
-
-                    if (!reconnect || !state._wsActive) {
-                        return;
-                    }
-
-                    const delay = valueRuntime.backoffDelay();
-                    state._wsAttempt++;
-
-                    state._wsReconnectTimer = setTimeout(scheduleReconnectHandlers.onTimeout, delay);
-                }
-            };
-
             opts = opts || {};
 
-            const protocols        = opts.protocols       || undefined;
-            const merge            = typeof opts.merge   === 'function' ? opts.merge   : null;
-            const onError          = typeof opts.onError === 'function' ? opts.onError : null;
-            const onClose          = typeof opts.onClose === 'function' ? opts.onClose : null;
-            const reconnect        = opts.reconnect !== false;
-            const reconnectDelay   = typeof opts.reconnectDelay    === 'number' ? Math.max(0, opts.reconnectDelay)    : 1000;
-            const reconnectDelayMax = typeof opts.reconnectDelayMax === 'number' ? Math.max(0, opts.reconnectDelayMax) : 30000;
+            const socketConfig = {
+                url              : url,
+                protocols        : opts.protocols || undefined,
+                merge            : typeof opts.merge   === 'function' ? opts.merge   : null,
+                onError          : typeof opts.onError === 'function' ? opts.onError : null,
+                onClose          : typeof opts.onClose === 'function' ? opts.onClose : null,
+                reconnect        : opts.reconnect !== false,
+                reconnectDelay   : typeof opts.reconnectDelay    === 'number' ? Math.max(0, opts.reconnectDelay)    : 1000,
+                reconnectDelayMax: typeof opts.reconnectDelayMax === 'number' ? Math.max(0, opts.reconnectDelayMax) : 30000
+            };
 
             // Replace any active connection. Pass false so _wsActive stays true
             // across the teardown — we're immediately setting it again below.
@@ -950,7 +836,124 @@
             state._wsActive  = true;
             state._wsAttempt = 0;
 
-            valueRuntime.openSocket();
+            state.openSocket(socketConfig);
+        }
+
+        /**
+         * Creates and wires a new WebSocket. Called on connect and each reconnect.
+         * @param {Object} socketConfig - Settings of the connect() call
+         */
+        openSocket(socketConfig) {
+            // Guard: disconnect() may have fired during a backoff delay.
+            if (!this._wsActive) {
+                return;
+            }
+
+            try {
+                this._ws = socketConfig.protocols !== undefined
+                    ? new WebSocket(socketConfig.url, socketConfig.protocols)
+                    : new WebSocket(socketConfig.url);
+            } catch (e) {
+                // Constructor throws synchronously on invalid URLs.
+                if (socketConfig.onError) {
+                    try { socketConfig.onError(e); } catch (_e) { /* swallow */ }
+                } else {
+                    console.error('wakaStore connect error:', e);
+                }
+
+                this.scheduleReconnect(socketConfig);
+                return;
+            }
+
+            this._ws.onopen = this.onSocketOpen;
+
+            this._ws.onmessage = this.onSocketMessage.bind(this, socketConfig);
+
+            this._ws.onerror = this.onSocketError.bind(this, socketConfig);
+
+            this._ws.onclose = this.onSocketClose.bind(this, socketConfig);
+        }
+
+        /**
+         * Schedules the next reconnect after an exponential backoff delay
+         * (base * 2^attempt, capped at max).
+         * @param {Object} socketConfig
+         */
+        scheduleReconnect(socketConfig) {
+            if (!socketConfig.reconnect || !this._wsActive) {
+                return;
+            }
+
+            const delay = Math.min(socketConfig.reconnectDelay * Math.pow(2, this._wsAttempt), socketConfig.reconnectDelayMax);
+            this._wsAttempt++;
+
+            this._wsReconnectTimer = setTimeout(this.reopenSocket.bind(this, socketConfig), delay);
+        }
+
+        reopenSocket(socketConfig) {
+            this._wsReconnectTimer = null;
+            this.openSocket(socketConfig);
+        }
+
+        onSocketOpen() {
+            // Reset backoff so the next reconnect starts from the base delay.
+            this._wsAttempt = 0;
+        }
+
+        onSocketMessage(socketConfig, event) {
+            if (!this._wsActive) {
+                return;
+            }
+
+            let data;
+
+            try {
+                data = JSON.parse(event.data);
+            } catch (_e) {
+                console.error('wakaStore: received non-JSON message, ignoring', event.data);
+                return;
+            }
+
+            if (socketConfig.merge) {
+                socketConfig.merge.call(this._proxy, data);
+                return;
+            }
+
+            // Default: shallow-merge onto the store — same convention as poll().
+            if (data && typeof data === 'object' && !Array.isArray(data)) {
+                Object.assign(this._proxy, data);
+            } else {
+                console.warn('wakaStore: default merge expects a plain object, got', typeof data, '— supply a merge callback for non-object messages');
+            }
+        }
+
+        onSocketError(socketConfig, event) {
+            if (socketConfig.onError) {
+                try { socketConfig.onError(event); } catch (_e) { /* swallow */ }
+            } else {
+                console.error('wakaStore WebSocket error:', event);
+            }
+            // onerror is always followed by onclose; reconnect logic lives there.
+        }
+
+        onSocketClose(socketConfig, event) {
+            this._ws = null;
+
+            if (!this._wsActive) {
+                return;
+            }
+
+            // onClose returning false vetoes reconnect for this event.
+            if (socketConfig.onClose) {
+                let result;
+                try { result = socketConfig.onClose(event); } catch (_e) { /* swallow */ }
+                if (result === false) {
+                    this._wsActive = false;
+                    return;
+                }
+            }
+
+            this.scheduleReconnect(socketConfig);
         }
 
         disconnect(_setInactive) {
@@ -982,36 +985,6 @@
         push(url, opts) {
             const state = this;
 
-            const valueHandlers = {
-                onRejected(error) {
-                    if (onError) {
-                        try { onError(error); } catch(_e) { /* swallow */ }
-                    }
-
-                    // Re-throw so the caller's .catch() / try-catch still fires.
-                    throw error;
-                },
-
-                onResolved(response) {
-                    if (!response) {
-                        return response;
-                    }
-
-                    if (merge) {
-                        merge.call(state._proxy, response);
-                        return response;
-                    }
-
-                    // Fold response back into the store (e.g. server-generated IDs,
-                    // timestamps). Skip gracefully for empty / non-object responses.
-                    if (response && typeof response === 'object' && !Array.isArray(response)) {
-                        Object.assign(state._proxy, response);
-                    }
-
-                    return response;
-                }
-            };
-
             opts = opts || {};
 
             const method        = opts.method        || 'PATCH';
@@ -1035,8 +1008,46 @@
             });
 
             return pluginRuntime.doFetch(url, fetchOptions)
-                .then(valueHandlers.onResolved)
-                .catch(valueHandlers.onRejected);
+                .then(state.applyPushResponse.bind(state, merge))
+                .catch(state.reportPushError.bind(state, onError));
+        }
+
+        /**
+         * Folds a push response back into the store (e.g. server-generated IDs,
+         * timestamps). Skips gracefully for empty / non-object responses.
+         * @param {Function|null} merge - Custom merge, called with this = store
+         * @param {Object} response
+         * @returns {Object} The response, unchanged
+         */
+        applyPushResponse(merge, response) {
+            if (!response) {
+                return response;
+            }
+
+            if (merge) {
+                merge.call(this._proxy, response);
+                return response;
+            }
+
+            if (response && typeof response === 'object' && !Array.isArray(response)) {
+                Object.assign(this._proxy, response);
+            }
+
+            return response;
+        }
+
+        /**
+         * Reports a push failure to onError, then re-throws so the caller's
+         * .catch() / try-catch still fires.
+         * @param {Function|null} onError
+         * @param {Error} error
+         */
+        reportPushError(onError, error) {
+            if (onError) {
+                try { onError(error); } catch(_e) { /* swallow */ }
+            }
+
+            throw error;
         }
 
         stopPoll() {
@@ -1111,27 +1122,31 @@
          * @returns {Promise<Object>}
          */
         doFetch(url, fetchOptions) {
-            const doFetchHandlers = {
-                onResolved(response) {
-                    if (!response.ok) {
-                        // Attach status + response so catch handlers can inspect without re-fetching.
-                        const error = new Error('wakaStore: HTTP ' + response.status + ' for ' + url);
-                        error.status = response.status;
-                        error.response = response;
-                        throw error;
-                    }
-
-                    // Non-JSON responses (e.g. 204 No Content) will reject and reach onError / catch.
-                    return response.json();
-                }
-            };
-
             // Deep-merge headers so the Accept default and caller-supplied headers both survive.
             const opts = Object.assign({}, DEFAULT_FETCH_OPTIONS, fetchOptions, {
                 headers: Object.assign({}, DEFAULT_FETCH_OPTIONS.headers, fetchOptions && fetchOptions.headers)
             });
 
-            return fetch(url, opts).then(doFetchHandlers.onResolved);
+            return fetch(url, opts).then(pluginRuntime.parseFetchResponse.bind(pluginRuntime, url));
+        },
+
+        /**
+         * Rejects non-ok responses and parses the JSON body of ok ones.
+         * @param {string} url - Requested URL, for the error message
+         * @param {Response} response
+         * @returns {Promise<Object>}
+         */
+        parseFetchResponse(url, response) {
+            if (!response.ok) {
+                // Attach status + response so catch handlers can inspect without re-fetching.
+                const error = new Error('wakaStore: HTTP ' + response.status + ' for ' + url);
+                error.status = response.status;
+                error.response = response;
+                throw error;
+            }
+
+            // Non-JSON responses (e.g. 204 No Content) will reject and reach onError / catch.
+            return response.json();
         },
 
         /**

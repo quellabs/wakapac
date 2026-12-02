@@ -81,18 +81,6 @@
          * @throws {Error} If the pattern contains malformed tokens or unmatched braces
          */
         _compilePattern(pattern) {
-            const compilePatternHandlers = {
-                captureSegmentParameter(_, key) {
-                    keys.push(key);
-                    return SEGMENT;
-                },
-
-                capturePathParameter(_, key) {
-                    keys.push(key);
-                    return WILDCARD;
-                }
-            };
-
             // Get pattern from cache if present
             if (_patternCache.has(pattern)) {
                 return _patternCache.get(pattern);
@@ -114,13 +102,16 @@
             const SEGMENT_SKIP      = '\u0003'; // placeholder for (?:[^/]+)
             const WILDCARD_SKIP     = '\u0004'; // placeholder for (?:.*)
 
+            const capturePathParameter = pluginRuntime._captureParameter.bind(pluginRuntime, keys, WILDCARD);
+            const captureSegmentParameter = pluginRuntime._captureParameter.bind(pluginRuntime, keys, SEGMENT);
+
             let processed = pattern
             // Named multi-segment wildcard: {name:**}
-                .replace(/\{([a-zA-Z_][a-zA-Z0-9_]*):\*\*\}/g, compilePatternHandlers.capturePathParameter)
+                .replace(/\{([a-zA-Z_][a-zA-Z0-9_]*):\*\*\}/g, capturePathParameter)
             // Named single-segment alias: {name:*}
-                .replace(/\{([a-zA-Z_][a-zA-Z0-9_]*):\*\}/g, compilePatternHandlers.captureSegmentParameter)
+                .replace(/\{([a-zA-Z_][a-zA-Z0-9_]*):\*\}/g, captureSegmentParameter)
             // Named segment: {name}
-                .replace(/\{([a-zA-Z_][a-zA-Z0-9_]*)\}/g, compilePatternHandlers.captureSegmentParameter)
+                .replace(/\{([a-zA-Z_][a-zA-Z0-9_]*)\}/g, captureSegmentParameter)
             // Bare multi-segment wildcard: ** (non-capturing, may appear multiple times)
                 .replace(/\*\*/g, WILDCARD_SKIP)
             // Bare single-segment wildcard: * (non-capturing)
@@ -145,6 +136,58 @@
         },
 
         /**
+         * String.replace() callback for named pattern tokens: records the
+         * parameter name and substitutes the placeholder. Bound per pattern
+         * with its key list and placeholder by _compilePattern().
+         * @param {string[]} keys - Parameter names collected in order
+         * @param {string} placeholder - Placeholder to substitute for the token
+         * @param {string} _match - The matched token
+         * @param {string} key - The captured parameter name
+         * @returns {string}
+         */
+        _captureParameter(keys, placeholder, _match, key) {
+            keys.push(key);
+            return placeholder;
+        },
+
+        /**
+         * Adds one key=value pair from a query string to the query object.
+         * Flag parameters (no value) become true; key[] accumulates into an Array.
+         * @param {Object} query - Query object being built
+         * @param {string} pair - One '&'-separated segment of the search string
+         */
+        _addQueryPair(query, pair) {
+            if (!pair) {
+                return;
+            }
+
+            const eqIndex = pair.indexOf('=');
+
+            if (eqIndex === -1) {
+                // Flag parameter with no value
+                query[decodeURIComponent(pair)] = true;
+                return;
+            }
+
+            const rawKey = decodeURIComponent(pair.slice(0, eqIndex));
+            const value  = decodeURIComponent(pair.slice(eqIndex + 1));
+
+            // PHP-style array syntax: key[] accumulates into an Array
+            if (rawKey.slice(-2) !== '[]') {
+                query[rawKey] = value;
+                return;
+            }
+
+            const key = rawKey.slice(0, -2);
+
+            if (Object.prototype.hasOwnProperty.call(query, key) && Array.isArray(query[key])) {
+                query[key].push(value);
+            } else {
+                query[key] = [value];
+            }
+        },
+
+        /**
          * Parses a URL search string into a plain object.
          * Flag parameters (no value) are boolean true. PHP-style bracket keys
          * (?tag[]=a&tag[]=b) collect into an Array: { tag: ['a', 'b'] }.
@@ -152,38 +195,6 @@
          * @returns {Object}
          */
         _parseQuery(search) {
-            const parseQueryHandlers = {
-                visitItem(pair) {
-                    if (!pair) {
-                        return;
-                    }
-
-                    const eqIndex = pair.indexOf('=');
-
-                    if (eqIndex === -1) {
-                        // Flag parameter with no value
-                        query[decodeURIComponent(pair)] = true;
-                        return;
-                    }
-
-                    const rawKey = decodeURIComponent(pair.slice(0, eqIndex));
-                    const value  = decodeURIComponent(pair.slice(eqIndex + 1));
-
-                    // PHP-style array syntax: key[] accumulates into an Array
-                    if (rawKey.slice(-2) === '[]') {
-                        const key = rawKey.slice(0, -2);
-
-                        if (Object.prototype.hasOwnProperty.call(query, key) && Array.isArray(query[key])) {
-                            query[key].push(value);
-                        } else {
-                            query[key] = [value];
-                        }
-                    } else {
-                        query[rawKey] = value;
-                    }
-                }
-            };
-
             const query = {};
 
             // Return query as-is when it's only 1 element long
@@ -195,7 +206,9 @@
             const pairs = search.slice(1).split('&');
 
             // Parse the pairs
-            pairs.forEach(parseQueryHandlers.visitItem);
+            for (const pair of pairs) {
+                pluginRuntime._addQueryPair(query, pair);
+            }
 
             return query;
         },
@@ -228,29 +241,25 @@
          * @private
          */
         _broadcastCurrentRoute(instance) {
-            const broadcastCurrentRouteHandlers = {
-                visitItem(pattern, pacId) {
-                    const params = instance.matchPattern(pattern, path);
-
-                    instance._pac.sendMessage(
-                        pacId,
-                        instance.MSG_ROUTE_CHANGE,
-                        params ? 1 : 0,
-                        0,
-                        {
-                            path  : path,
-                            query : pluginRuntime._parseQuery(location.search),
-                            params: params
-                        }
-                    );
-                }
-            };
-
             // Send a targeted message to each component that declared a pattern,
             // with matches pre-computed from that component's own data-pac-route
             const path = pluginRuntime._normalizePath(location.pathname);
 
-            instance._routeTable.forEach(broadcastCurrentRouteHandlers.visitItem);
+            for (const [pacId, pattern] of instance._routeTable) {
+                const params = instance.matchPattern(pattern, path);
+
+                instance._pac.sendMessage(
+                    pacId,
+                    instance.MSG_ROUTE_CHANGE,
+                    params ? 1 : 0,
+                    0,
+                    {
+                        path  : path,
+                        query : pluginRuntime._parseQuery(location.search),
+                        params: params
+                    }
+                );
+            }
         },
 
         /**
@@ -264,32 +273,28 @@
          * @private
          */
         _broadcastBeforeRoute(instance, path, search) {
-            const broadcastBeforeRouteHandlers = {
-                visitItem(pattern, pacId) {
-                    const params = instance.matchPattern(pattern, path);
-
-                    const result = instance._pac.sendMessage(
-                        pacId,
-                        instance.MSG_ROUTE_BEFORE,
-                        params ? 1 : 0,
-                        0,
-                        {
-                            path  : path,
-                            query : query,
-                            params: params
-                        }
-                    );
-
-                    if (result === false) {
-                        blocked = true;
-                    }
-                }
-            };
-
             const query = pluginRuntime._parseQuery(search);
             let blocked = false;
 
-            instance._routeTable.forEach(broadcastBeforeRouteHandlers.visitItem);
+            for (const [pacId, pattern] of instance._routeTable) {
+                const params = instance.matchPattern(pattern, path);
+
+                const result = instance._pac.sendMessage(
+                    pacId,
+                    instance.MSG_ROUTE_BEFORE,
+                    params ? 1 : 0,
+                    0,
+                    {
+                        path  : path,
+                        query : query,
+                        params: params
+                    }
+                );
+
+                if (result === false) {
+                    blocked = true;
+                }
+            }
 
             return blocked;
         }
@@ -405,22 +410,6 @@
              * @param {Object} config - The component's configuration
              */
             onComponentCreated(abstraction, pacId, _config) {
-                const componentLifecycleHandlers = {
-                    onTimeout() {
-                        pac.sendMessage(
-                            pacId,
-                            self.MSG_ROUTE_CHANGE,
-                            params ? 1 : 0,
-                            0,
-                            {
-                                path  : path,
-                                query : query,
-                                params: params
-                            }
-                        );
-                    }
-                };
-
                 // Fetch container
                 const container = pac.getContainerByPacId(pacId);
 
@@ -448,7 +437,11 @@
                 const query  = pluginRuntime._parseQuery(location.search);
                 const params = self.matchPattern(pattern, path);
 
-                setTimeout(componentLifecycleHandlers.onTimeout, 0);
+                setTimeout(pac.sendMessage.bind(pac, pacId, self.MSG_ROUTE_CHANGE, params ? 1 : 0, 0, {
+                    path  : path,
+                    query : query,
+                    params: params
+                }), 0);
             },
 
             /**
@@ -552,13 +545,6 @@
      * @returns {Object|null} Extracted params, or null if no match
      */
     WakaRoute.prototype.matchPattern = function matchPattern (pattern, path) {
-        const matchPatternHandlers = {
-            visitItem(key, index) {
-                const raw = match[index + 1];
-                params[key] = raw.indexOf('%') !== -1 ? decodeURIComponent(raw) : raw;
-            }
-        };
-
         const { regex, keys } = pluginRuntime._compilePattern(pattern);
         const match = pluginRuntime._normalizePath(path).match(regex);
 
@@ -569,7 +555,10 @@
         // Only decode if percent-encoded — location.pathname is already decoded by the browser.
         const params = {};
 
-        keys.forEach(matchPatternHandlers.visitItem);
+        for (let index = 0; index < keys.length; index++) {
+            const raw = match[index + 1];
+            params[keys[index]] = raw.indexOf('%') !== -1 ? decodeURIComponent(raw) : raw;
+        }
 
         return params;
     };
@@ -582,15 +571,11 @@
      * @returns {Object}
      */
     WakaRoute.prototype.getRouteTable = function getRouteTable () {
-        const getRouteTableHandlers = {
-            visitItem(pattern, pacId) {
-                table[pacId] = pattern;
-            }
-        };
-
         const table = {};
 
-        this._routeTable.forEach(getRouteTableHandlers.visitItem);
+        for (const [pacId, pattern] of this._routeTable) {
+            table[pacId] = pattern;
+        }
 
         return table;
     };
