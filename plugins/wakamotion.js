@@ -43,8 +43,7 @@
 
     /** Owns the state and lifecycle of one motion sample. */
     class MotionSample {
-        constructor(owner, event) {
-            this._owner = owner;
+        constructor(event) {
             this._event = event;
 
             this.roundValue = this.roundValue.bind(this);
@@ -54,16 +53,6 @@
 
         initialize() {
             const state = this;
-
-            // Throttle to MIN_DISPATCH_INTERVAL regardless of sensor rate.
-            // Sensors can fire 60-100+ times/sec; without this every event would
-            // trigger a full reactive broadcast even with threshold filtering.
-            state._now = Date.now();
-            if (state._now - _lastEventTime < MIN_DISPATCH_INTERVAL) {
-                return;
-            }
-
-            _lastEventTime = state._now;
 
             state._raw = state._event.accelerationIncludingGravity ?? {};
             state._rot = state._event.rotationRate ?? {};
@@ -359,7 +348,18 @@
          * @param {DeviceMotionEvent} event
          */
         onDeviceMotion(event) {
-            return new MotionSample(window, event).initialize();
+            // Throttle to MIN_DISPATCH_INTERVAL regardless of sensor rate.
+            // Sensors can fire 60-100+ times/sec; checking before building the
+            // sample avoids allocating one for every dropped event.
+            const now = Date.now();
+
+            if (now - _lastEventTime < MIN_DISPATCH_INTERVAL) {
+                return;
+            }
+
+            _lastEventTime = now;
+
+            return new MotionSample(event).initialize();
         }
     };
 

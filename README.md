@@ -89,7 +89,8 @@ Promises instead.
 
 Plugin message IDs use offsets from `MSG_PLUGIN`, reserving separate ranges for
 unrelated events. Plugins read `wakaPAC.MSG_PLUGIN` when loaded, using the standard
-`0x2000` base when loaded standalone.
+`0x2000` base when loaded standalone. WakaD3D is the exception: it cannot operate
+without wakaPAC, so wakaPAC must be loaded first.
 
 | Events | Offsets from `MSG_PLUGIN` |
 | --- | --- |
@@ -102,6 +103,7 @@ unrelated events. Plugins read `wakaPAC.MSG_PLUGIN` when loaded, using the stand
 | ColorPicker | `0x600` |
 | Canvas | `0x700`–`0x701` |
 | DSound | `0x800`–`0x80C` |
+| D3D | `0x900`–`0x903` |
 
 Equivalent video events share IDs across video plugins by design; equivalent
 editor events also share IDs across editor plugins. Mask, editor, and ColorPicker
