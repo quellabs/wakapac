@@ -350,14 +350,16 @@
      * message GENERIC_EVENT_BINDING_MESSAGES dispatches with the messages
      * handled by their own dedicated case in handlePacEvent (the click
      * family, submit, change, gesture, char, and the mouseenter/mouseleave
-     * descendant-hover messages). The drag family is deliberately absent:
+     * descendant-hover messages), plus MSG_INPUT: it is dispatched from
+     * beforeinput, so cancelling it blocks the edit before the DOM is
+     * mutated. The drag family is deliberately absent:
      * per the msgProc drag-and-drop docs, those are documented as NOT
      * cancellable — WakaPAC already prevents the browser's built-in drag
      * handling internally, regardless of what msgProc returns.
      */
     const CANCELLABLE_MESSAGES = new Set([
         MSG_LCLICK, MSG_MCLICK, MSG_RCLICK,
-        MSG_SUBMIT, MSG_CHANGE, MSG_GESTURE, MSG_CHAR,
+        MSG_SUBMIT, MSG_CHANGE, MSG_GESTURE, MSG_CHAR, MSG_INPUT,
         MSG_MOUSEENTER_DESCENDANT, MSG_MOUSELEAVE_DESCENDANT,
         ...GENERIC_EVENT_BINDING_MESSAGES.keys()
     ]);
