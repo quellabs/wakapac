@@ -388,6 +388,7 @@
                 // Clear timeout if controller is aborted by something else
                 requestState.controller.signal.addEventListener('abort', setupRequestTimeoutHandlers.onAbort.bind(this), {once: true});
             }
+
             return timeoutId;
         },
 
