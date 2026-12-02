@@ -33,7 +33,6 @@
         initialize() {
             const state = this;
 
-            state._self = state._owner;
             state._nextRequestId = 0;
 
             // Use the public message IDs for delivery as well as comparisons.
@@ -66,7 +65,7 @@
                 },
 
                 onRejected(error) {
-                    if (state._self.isCancellationError(error)) {
+                    if (state._owner.isCancellationError(error)) {
                         state._pac.postMessage(pacId, state._MSG_HTTP_ABORT, requestId, 0, {
                             error : error,
                             url   : url,
@@ -94,7 +93,7 @@
             const startTime = Date.now();
             const groupKey = opts.groupKey !== undefined ? opts.groupKey : pacId;
 
-            state._self.request(url, Object.assign({}, opts, {
+            state._owner.request(url, Object.assign({}, opts, {
                 method  : method,
                 groupKey: groupKey
             })).then(requestHandlers.onResolved).catch(requestHandlers.onRejected);
@@ -203,7 +202,7 @@
                  * Uses the default groupKey (pacId) set by the bridge.
                  */
                 cancel() {
-                    state._self.cancelGroup(pacId);
+                    state._owner.cancelGroup(pacId);
                 }
             };
         }
@@ -230,7 +229,7 @@
                  * @param {string} pacId - The component's data-pac-id
                  */
                 onComponentDestroyed(pacId) {
-                    state._self.cancelGroup(pacId);
+                    state._owner.cancelGroup(pacId);
                 }
             };
         }
@@ -641,14 +640,14 @@
          */
         cancelAll() {
             const cancelAllHandlers = {
-                visitItem(group) {
+                abortGroup(group) {
                     if (group.controller && !group.controller.signal.aborted) {
                         group.controller.abort();
                     }
                 }
             };
 
-            this._requestGroups.forEach(cancelAllHandlers.visitItem);
+            this._requestGroups.forEach(cancelAllHandlers.abortGroup);
 
             this._requestGroups.clear();
         },
@@ -660,7 +659,7 @@
          */
         getActiveRequestCount() {
             const getActiveRequestCountHandlers = {
-                visitItem(group) {
+                countActiveGroup(group) {
                     if (group.controller && !group.controller.signal.aborted) {
                         count++;
                     }
@@ -669,7 +668,7 @@
 
             let count = 0;
 
-            this._requestGroups.forEach(getActiveRequestCountHandlers.visitItem);
+            this._requestGroups.forEach(getActiveRequestCountHandlers.countActiveGroup);
 
             return count;
         },
@@ -823,11 +822,11 @@
          */
         buildHeaders(opts, body, bodyIsJson) {
             const buildHeadersHandlers = {
-                visitItem([key, value]) {
+                setUserHeader([key, value]) {
                     headers.set(key, value);
                 },
 
-                someCallback(key) { return key.toLowerCase() === 'accept'; }
+                isAcceptHeader(key) { return key.toLowerCase() === 'accept'; }
             };
 
             const headers = new Headers();
@@ -849,14 +848,14 @@
 
             // Add Accept header if not provided
             const userHeaders = opts.headers || {};
-            const hasAccept = Object.keys(userHeaders).some(buildHeadersHandlers.someCallback.bind(this));
+            const hasAccept = Object.keys(userHeaders).some(buildHeadersHandlers.isAcceptHeader.bind(this));
 
             if (!hasAccept) {
                 headers.set('Accept', 'application/json, text/plain, */*');
             }
 
             // Add user headers (override defaults)
-            Object.entries(userHeaders).forEach(buildHeadersHandlers.visitItem.bind(this));
+            Object.entries(userHeaders).forEach(buildHeadersHandlers.setUserHeader.bind(this));
 
             return headers;
         },
@@ -868,7 +867,7 @@
          */
         buildFetchPassthrough(opts) {
             const buildFetchPassthroughHandlers = {
-                visitItem(key) {
+                copyPassthroughOption(key) {
                     if (opts[key] !== undefined) {
                         fetchOptions[key] = opts[key];
                     }
@@ -888,7 +887,7 @@
                 'priority'
             ];
 
-            passthroughKeys.forEach(buildFetchPassthroughHandlers.visitItem.bind(this));
+            passthroughKeys.forEach(buildFetchPassthroughHandlers.copyPassthroughOption.bind(this));
 
             return fetchOptions;
         },
@@ -918,15 +917,15 @@
         normalizeUrlForGrouping(url, baseUrl) {
             try {
                 const normalizeUrlForGroupingHandlers = {
-                    visitItem(key) {
-                        const visitItemHandlers = {
-                            visitItem(value) {
+                    appendSortedKey(key) {
+                        const appendSortedKeyHandlers = {
+                            appendValue(value) {
                                 sortedParams.append(key, value);
                             }
                         };
 
                         // Preserve original insertion order of values for this key
-                        params.getAll(key).forEach(visitItemHandlers.visitItem.bind(this));
+                        params.getAll(key).forEach(appendSortedKeyHandlers.appendValue.bind(this));
                     }
                 };
 
@@ -945,7 +944,7 @@
                 const params = new URLSearchParams(urlObj.search);
                 const sortedParams = new URLSearchParams();
 
-                Array.from(new Set(params.keys())).sort().forEach(normalizeUrlForGroupingHandlers.visitItem.bind(this));
+                Array.from(new Set(params.keys())).sort().forEach(normalizeUrlForGroupingHandlers.appendSortedKey.bind(this));
 
                 urlObj.search = sortedParams.toString();
                 return urlObj.toString();
@@ -1169,12 +1168,12 @@
                 execute(resolve, reject) {
                     const executeHandlers = {
                         onTimeout() {
-                            controller.signal.removeEventListener('abort', pluginRuntime.onAbort);
+                            controller.signal.removeEventListener('abort', abortHandlers.onAbort);
                             resolve();
                         }
                     };
 
-                    const pluginRuntime = {
+                    const abortHandlers = {
                         onAbort() {
                             clearTimeout(timeoutId);
                             reject(self.createTaggedCancellationError('Request was cancelled during retry delay', 'cancelled'));
@@ -1188,7 +1187,7 @@
 
                     const timeoutId = setTimeout(executeHandlers.onTimeout, ms);
 
-                    controller.signal.addEventListener('abort', pluginRuntime.onAbort, {once: true});
+                    controller.signal.addEventListener('abort', abortHandlers.onAbort, {once: true});
                 }
             };
 
