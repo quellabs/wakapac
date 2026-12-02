@@ -345,22 +345,9 @@
     ]);
 
     /**
-     * Message types cancellable via msgProc returning false — mirrors Win32's
-     * "return 0 from WndProc to skip default processing." Cancelling skips
-     * WakaPAC's own handling and calls preventDefault() on the originating
-     * DOM event (e.g. blocking an edit for MSG_INPUT, page scrolling for
-     * MSG_MOUSEWHEEL, or a browser shortcut for MSG_KEYDOWN).
-     *
-     * Listed explicitly on purpose: whether a message is cancellable is a
-     * msgProc contract, independent of whether it also has a declarative
-     * data-pac-bind type. Deriving this set from GENERIC_EVENT_BINDING_MESSAGES
-     * once silently dropped keyboard, wheel and button messages when their
-     * bindings were removed.
-     *
-     * The drag family is deliberately absent: per the msgProc drag-and-drop
-     * docs, those are documented as NOT cancellable — WakaPAC already prevents
-     * the browser's built-in drag handling internally, regardless of what
-     * msgProc returns.
+     * Messages msgProc can cancel by returning false: skips WakaPAC's own
+     * handling and calls preventDefault() on the DOM event. Kept explicit,
+     * independent of the binding tables. Drag messages are not cancellable.
      */
     const CANCELLABLE_MESSAGES = new Set([
         MSG_LBUTTONDOWN, MSG_MBUTTONDOWN, MSG_RBUTTONDOWN,
