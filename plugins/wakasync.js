@@ -46,90 +46,110 @@
         }
 
         request(pacId, method, url, opts) {
-            const state = this;
-
-            const requestHandlers = {
-                onResolved(data) {
-                    const endTime = Date.now();
-
-                    state._pac.postMessage(pacId, state._MSG_HTTP_SUCCESS, requestId, 0, {
-                        data  : data,
-                        url   : url,
-                        method: method,
-                        timing: {
-                            startTime: startTime,
-                            endTime  : endTime,
-                            duration : endTime - startTime
-                        }
-                    });
-                },
-
-                onRejected(error) {
-                    if (state._owner.isCancellationError(error)) {
-                        state._pac.postMessage(pacId, state._MSG_HTTP_ABORT, requestId, 0, {
-                            error : error,
-                            url   : url,
-                            method: method
-                        });
-                    } else {
-                        const status = error.response && error.response.status
-                            ? error.response.status
-                            : 0;
-
-                        state._pac.postMessage(pacId, state._MSG_HTTP_ERROR, requestId, status, {
-                            error : error,
-                            url   : url,
-                            method: method,
-                            status: status,
-                            code  : error.code || null
-                        });
-                    }
-                }
-            };
-
             opts = opts || {};
 
-            const requestId = ++state._nextRequestId;
-            const startTime = Date.now();
+            const requestId = ++this._nextRequestId;
             const groupKey = opts.groupKey !== undefined ? opts.groupKey : pacId;
 
-            state._owner.request(url, Object.assign({}, opts, {
+            const requestContext = {
+                pacId    : pacId,
+                requestId: requestId,
+                method   : method,
+                url      : url,
+                startTime: Date.now()
+            };
+
+            this.deliverResponse(requestContext, Object.assign({}, opts, {
                 method  : method,
                 groupKey: groupKey
-            })).then(requestHandlers.onResolved).catch(requestHandlers.onRejected);
+            }));
 
             return requestId;
         }
 
+        /**
+         * Runs the request and posts its outcome to the component as a message.
+         * Never rejects: every outcome is delivered through postMessage.
+         * @param {Object} requestContext - pacId, requestId, method, url and startTime
+         * @param {Object} requestOptions - Options passed to WakaSync.request()
+         * @returns {Promise<void>}
+         */
+        async deliverResponse(requestContext, requestOptions) {
+            try {
+                const data = await this._owner.request(requestContext.url, requestOptions);
+                this.postSuccess(requestContext, data);
+            } catch (error) {
+                this.postFailure(requestContext, error);
+            }
+        }
+
+        postSuccess(requestContext, data) {
+            const endTime = Date.now();
+
+            this._pac.postMessage(requestContext.pacId, this._MSG_HTTP_SUCCESS, requestContext.requestId, 0, {
+                data  : data,
+                url   : requestContext.url,
+                method: requestContext.method,
+                timing: {
+                    startTime: requestContext.startTime,
+                    endTime  : endTime,
+                    duration : endTime - requestContext.startTime
+                }
+            });
+        }
+
+        postFailure(requestContext, error) {
+            if (this._owner.isCancellationError(error)) {
+                this._pac.postMessage(requestContext.pacId, this._MSG_HTTP_ABORT, requestContext.requestId, 0, {
+                    error : error,
+                    url   : requestContext.url,
+                    method: requestContext.method
+                });
+
+                return;
+            }
+
+            const status = error.response && error.response.status
+                ? error.response.status
+                : 0;
+
+            this._pac.postMessage(requestContext.pacId, this._MSG_HTTP_ERROR, requestContext.requestId, status, {
+                error : error,
+                url   : requestContext.url,
+                method: requestContext.method,
+                status: status,
+                code  : error.code || null
+            });
+        }
+
+        /**
+         * Merges component defaults with per-request options.
+         * Per-request options take precedence over component defaults.
+         * Headers are deep-merged so both layers contribute.
+         * @param {Object} defaults - Component defaults
+         * @param {Object} [opts] - Per-request options
+         * @returns {Object} Merged options
+         */
+        mergeOptions(defaults, opts) {
+            return Object.assign({}, defaults, opts, {
+                headers: Object.assign({}, defaults.headers, opts && opts.headers)
+            });
+        }
+
+        /**
+         * Merges component defaults with per-request options,
+         * adding a request body.
+         * @param {Object} defaults - Component defaults
+         * @param {*} data - Request body
+         * @param {Object} [opts] - Per-request options
+         * @returns {Object} Merged options with data
+         */
+        mergeOptionsWithData(defaults, data, opts) {
+            return Object.assign(this.mergeOptions(defaults, opts), { data });
+        }
+
         createHandle(pacId, defaults) {
             const state = this;
-
-            const createHandleRuntime = {
-                /**
-                 * Merges component defaults with per-request options.
-                 * Per-request options take precedence over component defaults.
-                 * Headers are deep-merged so both layers contribute.
-                 * @param {Object} [opts] - Per-request options
-                 * @returns {Object} Merged options
-                 */
-                mergeOpts(opts) {
-                    return Object.assign({}, defaults, opts, {
-                        headers: Object.assign({}, defaults.headers, opts && opts.headers)
-                    });
-                },
-
-                /**
-                 * Merges component defaults with per-request options,
-                 * adding a request body.
-                 * Headers are deep-merged so both layers contribute.
-                 * @param {*} data - Request body
-                 * @param {Object} [opts] - Per-request options
-                 * @returns {Object} Merged options with data
-                 */
-                mergeOptsWithData(data, opts) {
-                    return Object.assign(createHandleRuntime.mergeOpts(opts), { data });
-                }
-            };
 
             defaults = defaults || {};
 
@@ -141,7 +161,7 @@
                  * @returns {number} Request ID
                  */
                 get(url, opts) {
-                    return state.request(pacId, 'GET', url, createHandleRuntime.mergeOpts(opts));
+                    return state.request(pacId, 'GET', url, state.mergeOptions(defaults, opts));
                 },
 
                 /**
@@ -152,7 +172,7 @@
                  * @returns {number} Request ID
                  */
                 post(url, data, opts) {
-                    return state.request(pacId, 'POST', url, createHandleRuntime.mergeOptsWithData(data, opts));
+                    return state.request(pacId, 'POST', url, state.mergeOptionsWithData(defaults, data, opts));
                 },
 
                 /**
@@ -163,7 +183,7 @@
                  * @returns {number} Request ID
                  */
                 put(url, data, opts) {
-                    return state.request(pacId, 'PUT', url, createHandleRuntime.mergeOptsWithData(data, opts));
+                    return state.request(pacId, 'PUT', url, state.mergeOptionsWithData(defaults, data, opts));
                 },
 
                 /**
@@ -174,7 +194,7 @@
                  * @returns {number} Request ID
                  */
                 patch(url, data, opts) {
-                    return state.request(pacId, 'PATCH', url, createHandleRuntime.mergeOptsWithData(data, opts));
+                    return state.request(pacId, 'PATCH', url, state.mergeOptionsWithData(defaults, data, opts));
                 },
 
                 /**
@@ -184,7 +204,7 @@
                  * @returns {number} Request ID
                  */
                 delete(url, opts) {
-                    return state.request(pacId, 'DELETE', url, createHandleRuntime.mergeOpts(opts));
+                    return state.request(pacId, 'DELETE', url, state.mergeOptions(defaults, opts));
                 },
 
                 /**
@@ -194,7 +214,7 @@
                  * @returns {number} Request ID
                  */
                 head(url, opts) {
-                    return state.request(pacId, 'HEAD', url, createHandleRuntime.mergeOpts(opts));
+                    return state.request(pacId, 'HEAD', url, state.mergeOptions(defaults, opts));
                 },
 
                 /**
@@ -232,6 +252,53 @@
                     state._owner.cancelGroup(pacId);
                 }
             };
+        }
+    }
+
+    /** Owns one retry delay that rejects early when its abort signal fires. */
+    class AbortableDelay {
+        constructor(wakaSync, ms, signal) {
+            this._wakaSync = wakaSync;
+            this._ms = ms;
+            this._signal = signal;
+            this._timeoutId = null;
+
+            this.start = this.start.bind(this);
+            this.onTimeout = this.onTimeout.bind(this);
+            this.onAbort = this.onAbort.bind(this);
+        }
+
+        /**
+         * Promise executor: starts the timer and listens for abort.
+         * @param {Function} resolve - Resolves when the delay elapses
+         * @param {Function} reject - Rejects with a cancellation error on abort
+         */
+        start(resolve, reject) {
+            this._resolve = resolve;
+            this._reject = reject;
+
+            if (this._signal.aborted) {
+                this.rejectCancelled();
+                return;
+            }
+
+            this._timeoutId = setTimeout(this.onTimeout, this._ms);
+
+            this._signal.addEventListener('abort', this.onAbort, {once: true});
+        }
+
+        onTimeout() {
+            this._signal.removeEventListener('abort', this.onAbort);
+            this._resolve();
+        }
+
+        onAbort() {
+            clearTimeout(this._timeoutId);
+            this.rejectCancelled();
+        }
+
+        rejectCancelled() {
+            this._reject(this._wakaSync.createTaggedCancellationError('Request was cancelled during retry delay', 'cancelled'));
         }
     }
 
@@ -324,15 +391,6 @@
          * @returns {Function} Unsubscribe function
          */
         _addInterceptor(list, fn) {
-            const addInterceptorHandlers = {
-                removeInterceptor() {
-                    const idx = list.indexOf(entry);
-                    if (idx !== -1) {
-                        list.splice(idx, 1);
-                    }
-                }
-            };
-
             if (typeof fn !== 'function') {
                 throw new Error('Interceptor must be a function');
             }
@@ -340,7 +398,22 @@
             const entry = {id: ++this._interceptorId, fn};
             list.push(entry);
 
-            return addInterceptorHandlers.removeInterceptor.bind(this);
+            return this._removeInterceptor.bind(this, list, entry);
+        },
+
+        /**
+         * Removes an interceptor entry from its list, if still present.
+         * Bound per entry by _addInterceptor() to form the unsubscribe function.
+         * @private
+         * @param {Array} list - Interceptor list (request or response)
+         * @param {Object} entry - Entry created by _addInterceptor()
+         */
+        _removeInterceptor(list, entry) {
+            const idx = list.indexOf(entry);
+
+            if (idx !== -1) {
+                list.splice(idx, 1);
+            }
         },
 
         /**
@@ -369,26 +442,25 @@
             let timeoutId = null;
 
             if (interceptedConfig.timeout > 0) {
-                const setupRequestTimeoutHandlers = {
-                    onAbort() {
-                        clearTimeout(timeoutId);
-                    },
-
-                    onTimeout() {
-                        if (!requestState.controller.signal.aborted) {
-                            requestState.timedOut = true;
-                            requestState.controller.abort();
-                        }
-                    }
-                };
-
-                timeoutId = setTimeout(setupRequestTimeoutHandlers.onTimeout.bind(this), interceptedConfig.timeout);
+                timeoutId = setTimeout(this._onRequestTimeout.bind(this, requestState), interceptedConfig.timeout);
 
                 // Clear timeout if controller is aborted by something else
-                requestState.controller.signal.addEventListener('abort', setupRequestTimeoutHandlers.onAbort.bind(this), {once: true});
+                requestState.controller.signal.addEventListener('abort', clearTimeout.bind(globalThis, timeoutId), {once: true});
             }
 
             return timeoutId;
+        },
+
+        /**
+         * Aborts a request whose timeout elapsed, flagging it as timed out.
+         * @private
+         * @param {Object} requestState - Request state
+         */
+        _onRequestTimeout(requestState) {
+            if (!requestState.controller.signal.aborted) {
+                requestState.timedOut = true;
+                requestState.controller.abort();
+            }
         },
 
         _handleRequestFailure(error, requestState, interceptedConfig) {
@@ -639,15 +711,11 @@
          * @public
          */
         cancelAll() {
-            const cancelAllHandlers = {
-                abortGroup(group) {
-                    if (group.controller && !group.controller.signal.aborted) {
-                        group.controller.abort();
-                    }
+            for (const group of this._requestGroups.values()) {
+                if (group.controller && !group.controller.signal.aborted) {
+                    group.controller.abort();
                 }
-            };
-
-            this._requestGroups.forEach(cancelAllHandlers.abortGroup);
+            }
 
             this._requestGroups.clear();
         },
@@ -658,17 +726,13 @@
          * @returns {number} Number of active requests
          */
         getActiveRequestCount() {
-            const getActiveRequestCountHandlers = {
-                countActiveGroup(group) {
-                    if (group.controller && !group.controller.signal.aborted) {
-                        count++;
-                    }
-                }
-            };
-
             let count = 0;
 
-            this._requestGroups.forEach(getActiveRequestCountHandlers.countActiveGroup);
+            for (const group of this._requestGroups.values()) {
+                if (group.controller && !group.controller.signal.aborted) {
+                    count++;
+                }
+            }
 
             return count;
         },
@@ -680,10 +744,6 @@
          * @returns {Object} Normalized configuration
          */
         validateAndNormalizeConfig(url, opts) {
-            const validateAndNormalizeConfigHandlers = {
-                acceptResponse(response) { return response.ok; }
-            };
-
             // Validate required URL parameter
             if (!url || typeof url !== 'string') {
                 const error = new Error('URL must be a non-empty string');
@@ -726,7 +786,7 @@
                 fetchOptions,
                 timeout        : Math.max(0, parseInt(merged.timeout) || 30000),
                 ignoreAbort    : !!merged.ignoreAbort,
-                validateStatus : merged.validateStatus || validateAndNormalizeConfigHandlers.acceptResponse.bind(this),
+                validateStatus : merged.validateStatus || this._isOkResponse,
                 responseType   : merged.responseType || 'auto',
                 onSuccess      : merged.onSuccess,
                 onError        : merged.onError,
@@ -821,14 +881,6 @@
          * @returns {Headers} Headers object
          */
         buildHeaders(opts, body, bodyIsJson) {
-            const buildHeadersHandlers = {
-                setUserHeader([key, value]) {
-                    headers.set(key, value);
-                },
-
-                isAcceptHeader(key) { return key.toLowerCase() === 'accept'; }
-            };
-
             const headers = new Headers();
 
             // Add content type based on body
@@ -848,16 +900,38 @@
 
             // Add Accept header if not provided
             const userHeaders = opts.headers || {};
-            const hasAccept = Object.keys(userHeaders).some(buildHeadersHandlers.isAcceptHeader.bind(this));
+            const hasAccept = Object.keys(userHeaders).some(this._isAcceptHeaderName);
 
             if (!hasAccept) {
                 headers.set('Accept', 'application/json, text/plain, */*');
             }
 
             // Add user headers (override defaults)
-            Object.entries(userHeaders).forEach(buildHeadersHandlers.setUserHeader.bind(this));
+            for (const [key, value] of Object.entries(userHeaders)) {
+                headers.set(key, value);
+            }
 
             return headers;
+        },
+
+        /**
+         * Checks whether a header name is Accept, case-insensitively.
+         * @private
+         * @param {string} name - Header name
+         * @returns {boolean} True for the Accept header
+         */
+        _isAcceptHeaderName(name) {
+            return name.toLowerCase() === 'accept';
+        },
+
+        /**
+         * Default status validation: accepts 2xx responses.
+         * @private
+         * @param {Response} response - Fetch response
+         * @returns {boolean} True when response.ok
+         */
+        _isOkResponse(response) {
+            return response.ok;
         },
 
         /**
@@ -866,14 +940,6 @@
          * @returns {Object} Fetch options
          */
         buildFetchPassthrough(opts) {
-            const buildFetchPassthroughHandlers = {
-                copyPassthroughOption(key) {
-                    if (opts[key] !== undefined) {
-                        fetchOptions[key] = opts[key];
-                    }
-                }
-            };
-
             const fetchOptions = {};
             const passthroughKeys = [
                 'credentials',
@@ -887,7 +953,11 @@
                 'priority'
             ];
 
-            passthroughKeys.forEach(buildFetchPassthroughHandlers.copyPassthroughOption.bind(this));
+            for (const key of passthroughKeys) {
+                if (opts[key] !== undefined) {
+                    fetchOptions[key] = opts[key];
+                }
+            }
 
             return fetchOptions;
         },
@@ -916,19 +986,6 @@
          */
         normalizeUrlForGrouping(url, baseUrl) {
             try {
-                const normalizeUrlForGroupingHandlers = {
-                    appendSortedKey(key) {
-                        const appendSortedKeyHandlers = {
-                            appendValue(value) {
-                                sortedParams.append(key, value);
-                            }
-                        };
-
-                        // Preserve original insertion order of values for this key
-                        params.getAll(key).forEach(appendSortedKeyHandlers.appendValue.bind(this));
-                    }
-                };
-
                 let defaultBase;
 
                 if (typeof globalThis !== 'undefined' && globalThis.location) {
@@ -944,7 +1001,12 @@
                 const params = new URLSearchParams(urlObj.search);
                 const sortedParams = new URLSearchParams();
 
-                Array.from(new Set(params.keys())).sort().forEach(normalizeUrlForGroupingHandlers.appendSortedKey.bind(this));
+                for (const key of Array.from(new Set(params.keys())).sort()) {
+                    // Preserve original insertion order of values for this key
+                    for (const value of params.getAll(key)) {
+                        sortedParams.append(key, value);
+                    }
+                }
 
                 urlObj.search = sortedParams.toString();
                 return urlObj.toString();
@@ -1001,20 +1063,12 @@
 
             // If AbortSignal.any is supported, combine signals cleanly
             if (typeof AbortSignal.any === 'function') {
-                const createCombinedControllerHandlers = {
-                    onAbort() {
-                        if (!internal.signal.aborted) {
-                            internal.abort(anySignal.reason);
-                        }
-                    }
-                };
-
                 const anySignal = AbortSignal.any([
                     internal.signal,
                     config.abortController.signal
                 ]);
 
-                anySignal.addEventListener('abort', createCombinedControllerHandlers.onAbort.bind(this), {once: true});
+                anySignal.addEventListener('abort', this._forwardAbort.bind(this, internal, anySignal), {once: true});
 
                 return internal;
             }
@@ -1023,18 +1077,22 @@
             if (config.abortController.signal.aborted) {
                 internal.abort();
             } else {
-                const createCombinedControllerHandlers = {
-                    onAbort() {
-                        if (!internal.signal.aborted) {
-                            internal.abort();
-                        }
-                    }
-                };
-
-                config.abortController.signal.addEventListener('abort', createCombinedControllerHandlers.onAbort.bind(this), {once: true});
+                config.abortController.signal.addEventListener('abort', this._forwardAbort.bind(this, internal, null), {once: true});
             }
 
             return internal;
+        },
+
+        /**
+         * Aborts the target controller unless it is already aborted.
+         * @private
+         * @param {AbortController} target - Controller to abort
+         * @param {AbortSignal|null} reasonSignal - Signal whose reason is forwarded, or null for none
+         */
+        _forwardAbort(target, reasonSignal) {
+            if (!target.signal.aborted) {
+                target.abort(reasonSignal ? reasonSignal.reason : undefined);
+            }
         },
 
         /**
@@ -1164,36 +1222,9 @@
          * @returns {Promise} Delay promise
          */
         delayWithAbortCheck(ms, controller) {
-            const delayWithAbortCheckHandlers = {
-                execute(resolve, reject) {
-                    const executeHandlers = {
-                        onTimeout() {
-                            controller.signal.removeEventListener('abort', abortHandlers.onAbort);
-                            resolve();
-                        }
-                    };
+            const delay = new AbortableDelay(this, ms, controller.signal);
 
-                    const abortHandlers = {
-                        onAbort() {
-                            clearTimeout(timeoutId);
-                            reject(self.createTaggedCancellationError('Request was cancelled during retry delay', 'cancelled'));
-                        }
-                    };
-
-                    if (controller.signal.aborted) {
-                        reject(self.createTaggedCancellationError('Request was cancelled during retry delay', 'cancelled'));
-                        return;
-                    }
-
-                    const timeoutId = setTimeout(executeHandlers.onTimeout, ms);
-
-                    controller.signal.addEventListener('abort', abortHandlers.onAbort, {once: true});
-                }
-            };
-
-            const self = this;
-
-            return new Promise(delayWithAbortCheckHandlers.execute);
+            return new Promise(delay.start);
         },
 
         /**
@@ -1339,10 +1370,6 @@
 
                 // Use streaming reader to avoid reading entire body
                 if (clone.body && typeof clone.body.getReader === 'function') {
-                    const safeGetResponseTextHandlers = {
-                        decodeChunk(c) { return decoder.decode(c, {stream: true}); }
-                    };
-
                     const reader = clone.body.getReader();
                     const chunks = [];
                     let totalBytes = 0;
@@ -1374,7 +1401,14 @@
                     }
 
                     const decoder = new TextDecoder('utf-8', {fatal: false});
-                    const text = chunks.map(safeGetResponseTextHandlers.decodeChunk.bind(this)).join('') + decoder.decode();  // flush any remaining bytes
+                    let text = '';
+
+                    for (const chunk of chunks) {
+                        text += decoder.decode(chunk, {stream: true});
+                    }
+
+                    text += decoder.decode();  // flush any remaining bytes
+
                     return text.slice(0, 200);
                 }
 
@@ -1512,13 +1546,7 @@
     if (typeof module !== 'undefined' && module.exports) {
         module.exports = {WakaSync, wakaSync};
     } else if (typeof define === 'function' && define.amd) {
-        const wakasyncHandlers = {
-            defineCallback() {
-                return {WakaSync, wakaSync};
-            }
-        };
-
-        define(wakasyncHandlers.defineCallback);
+        define({WakaSync, wakaSync});
     } else if (typeof window !== 'undefined') {
         window.WakaSync = WakaSync;
         window.wakaSync = wakaSync;
