@@ -144,22 +144,22 @@
             }
 
             if (brush._type === 'linear') {
-                const resolveBrushHandlers = {
-                    visitItem(s) { return g.addColorStop(s.offset, s.color); }
-                };
-
                 const g = dc.createLinearGradient(brush.x1, brush.y1, brush.x2, brush.y2);
-                brush._stops.forEach(resolveBrushHandlers.visitItem.bind(this));
+
+                for (const s of brush._stops) {
+                    g.addColorStop(s.offset, s.color);
+                }
+
                 return g;
             }
 
             if (brush._type === 'radial') {
-                const resolveBrushHandlers = {
-                    visitItem(s) { return g.addColorStop(s.offset, s.color); }
-                };
-
                 const g = dc.createRadialGradient(brush.x1, brush.y1, brush.r1, brush.x2, brush.y2, brush.r2);
-                brush._stops.forEach(resolveBrushHandlers.visitItem.bind(this));
+
+                for (const s of brush._stops) {
+                    g.addColorStop(s.offset, s.color);
+                }
+
                 return g;
             }
 
@@ -318,6 +318,39 @@
         },
 
         /**
+         * Checks whether a @font-face block serves the requested weight.
+         * @param {string} targetWeight - Requested weight, e.g. '400' or 'normal'
+         * @param {string} block - @font-face block body
+         * @returns {boolean}
+         */
+        blockMatchesWeight(targetWeight, block) {
+            const w = this.extractProp(block, 'font-weight');
+
+            // No weight declared — treat as normal
+            if (!w) {
+                return targetWeight === 'normal' || targetWeight === '400';
+            }
+
+            // Google may declare a range e.g. "400 700" for variable fonts
+            if (w.includes(' ')) {
+                const [lo, hi] = w.split(/\s+/).map(Number);
+                const t = parseInt(targetWeight, 10);
+                return !isNaN(t) && t >= lo && t <= hi;
+            }
+
+            return w === targetWeight;
+        },
+
+        /**
+         * Checks whether a @font-face block is the one Google marks as latin.
+         * @param {string} block - @font-face block body
+         * @returns {boolean}
+         */
+        isLatinBlock(block) {
+            return /\/\*\s*latin\s*\*\//.test(block);
+        },
+
+        /**
          * Parses a Google Fonts CSS stylesheet and extracts the font binary URL
          * and family name for the latin subset, filtered by weight.
          *
@@ -333,28 +366,6 @@
          * @returns {{ family: string, url: string } | null}
          */
         parseCSS(css, weight) {
-            const parseCSSHandlers = {
-                findItem(block) { return /\/\*\s*latin\s*\*\//.test(block); },
-
-                matchesItem(block) {
-                    const w = this.extractProp(block, 'font-weight');
-
-                    // No weight declared — treat as normal
-                    if (!w) {
-                        return targetWeight === 'normal' || targetWeight === '400';
-                    }
-
-                    // Google may declare a range e.g. "400 700" for variable fonts
-                    if (w.includes(' ')) {
-                        const [lo, hi] = w.split(/\s+/).map(Number);
-                        const t = parseInt(targetWeight, 10);
-                        return !isNaN(t) && t >= lo && t <= hi;
-                    }
-
-                    return w === targetWeight;
-                }
-            };
-
             const targetWeight = String(weight ?? 'normal');
             const blocks = css.split('@font-face').slice(1);
 
@@ -363,13 +374,13 @@
             }
 
             // Filter blocks by weight
-            const weightMatches = blocks.filter(parseCSSHandlers.matchesItem.bind(this));
+            const weightMatches = blocks.filter(this.blockMatchesWeight.bind(this, targetWeight));
 
             // Fall back to all blocks if weight filter yields nothing
             const candidates = weightMatches.length > 0 ? weightMatches : blocks;
 
             // Prefer latin subset — Google Fonts marks it with a '/* latin */' comment
-            const latinBlock = candidates.find(parseCSSHandlers.findItem.bind(this));
+            const latinBlock = candidates.find(this.isLatinBlock);
             const winner = latinBlock ?? candidates[0];
 
             // Extract data from the Google result

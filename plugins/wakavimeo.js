@@ -91,6 +91,8 @@
             this.onPlay = this.onPlay.bind(this);
             this.onTimeupdate = this.onTimeupdate.bind(this);
             this.onLoaded = this.onLoaded.bind(this);
+            this.onMetadataLoaded = this.onMetadataLoaded.bind(this);
+            this.onMetadataFailed = this.onMetadataFailed.bind(this);
         }
 
         initialize() {
@@ -225,33 +227,31 @@
         onLoaded() {
             const state = this;
 
-            const onLoadedHandlers = {
-                onRejected(err) {
-                    state._pac.sendMessage(state._pacId, state._msgConstants.MSG_VIDEO_ERROR, 0, 0, {
-                        message: err.message ?? 'Error reading video metadata'
-                    });
-                },
-
-                onResolved([duration, videoWidth, videoHeight]) {
-                    // Update the abstraction
-                    state._abstraction.duration = duration;
-                    state._abstraction.videoWidth = videoWidth;
-                    state._abstraction.videoHeight = videoHeight;
-
-                    // Notify msgProc
-                    state._pac.sendMessage(state._pacId, state._msgConstants.MSG_VIDEO_LOADED, 0, 0, {
-                        duration,
-                        videoWidth,
-                        videoHeight
-                    });
-                }
-            };
-
             Promise.all([
                 state._player.getDuration(),
                 state._player.getVideoWidth(),
                 state._player.getVideoHeight()
-            ]).then(onLoadedHandlers.onResolved).catch(onLoadedHandlers.onRejected);
+            ]).then(state.onMetadataLoaded).catch(state.onMetadataFailed);
+        }
+
+        onMetadataLoaded([duration, videoWidth, videoHeight]) {
+            // Update the abstraction
+            this._abstraction.duration = duration;
+            this._abstraction.videoWidth = videoWidth;
+            this._abstraction.videoHeight = videoHeight;
+
+            // Notify msgProc
+            this._pac.sendMessage(this._pacId, this._msgConstants.MSG_VIDEO_LOADED, 0, 0, {
+                duration,
+                videoWidth,
+                videoHeight
+            });
+        }
+
+        onMetadataFailed(err) {
+            this._pac.sendMessage(this._pacId, this._msgConstants.MSG_VIDEO_ERROR, 0, 0, {
+                message: err.message ?? 'Error reading video metadata'
+            });
         }
 
         attachListeners() {
@@ -440,16 +440,8 @@
                  * @param {string} pacId
                  */
                 onComponentDestroyed(pacId) {
-                    const onComponentDestroyedHandlers = {
-                        onRejected() {
-                            // Ignore errors during destruction.
-                        },
-
-                        findIndexCallback(p) { return p.pacId === pacId; }
-                    };
-
                     // Remove from the pending queue if the SDK has not loaded yet
-                    const pendingIndex = _pendingInits.findIndex(onComponentDestroyedHandlers.findIndexCallback.bind(this));
+                    const pendingIndex = pluginRuntime.findPendingIndex(pacId);
 
                     if (pendingIndex !== -1) {
                         _pendingInits.splice(pendingIndex, 1);
@@ -463,7 +455,7 @@
 
                     // destroy() returns a Promise; we don't await it since the
                     // component is already being torn down.
-                    entry.player.destroy().catch(onComponentDestroyedHandlers.onRejected);
+                    entry.player.destroy().catch(pluginRuntime.ignoreDestroyError);
 
                     // Unregister the component
                     _registry.delete(pacId);
@@ -478,41 +470,6 @@
          * only injects once. Drains the pending queue on load.
          */
         ensureApiLoaded() {
-            const ensureApiLoadedHandlers = {
-                onerror() {
-                    // Script failed to load (network error, CSP block, etc.).
-                    // Notify each queued component via MSG_VIDEO_ERROR so msgProc can
-                    // react rather than silently waiting forever.
-                    for (const pending of _pendingInits) {
-                        pending.pac.sendMessage(
-                            pending.pacId,
-                            pending.msgConstants.MSG_VIDEO_ERROR,
-                            0, 0,
-                            {message: 'Vimeo Player SDK failed to load'}
-                        );
-                    }
-
-                    _pendingInits.length = 0;
-                },
-
-                onload() {
-                    _apiReady = true;
-
-                    for (const pending of _pendingInits) {
-                        pluginRuntime.createPlayer(
-                            pending.abstraction,
-                            pending.pacId,
-                            pending.videoId,
-                            pending.pac,
-                            pending.msgConstants,
-                            pending.embedOptions
-                        );
-                    }
-
-                    _pendingInits.length = 0;
-                }
-            };
-
             if (_apiReady || _apiLoading) {
                 return;
             }
@@ -523,11 +480,82 @@
             tag.id = 'waka-vimeo-api-script';
             tag.src = 'https://player.vimeo.com/api/player.js';
 
-            tag.onload = ensureApiLoadedHandlers.onload;
+            tag.onload = pluginRuntime.onScriptLoad;
 
-            tag.onerror = ensureApiLoadedHandlers.onerror;
+            tag.onerror = pluginRuntime.onScriptError;
 
             (document.head ?? document.body).appendChild(tag);
+        },
+
+        /**
+         * Marks the SDK ready and constructs every queued player.
+         */
+        onScriptLoad() {
+            _apiReady = true;
+
+            for (const pending of _pendingInits) {
+                pluginRuntime.createPlayer(
+                    pending.abstraction,
+                    pending.pacId,
+                    pending.videoId,
+                    pending.pac,
+                    pending.msgConstants,
+                    pending.embedOptions
+                );
+            }
+
+            _pendingInits.length = 0;
+        },
+
+        /**
+         * Script failed to load (network error, CSP block, etc.).
+         * Notifies each queued component via MSG_VIDEO_ERROR so msgProc can
+         * react rather than silently waiting forever.
+         */
+        onScriptError() {
+            for (const pending of _pendingInits) {
+                pending.pac.sendMessage(
+                    pending.pacId,
+                    pending.msgConstants.MSG_VIDEO_ERROR,
+                    0, 0,
+                    {message: 'Vimeo Player SDK failed to load'}
+                );
+            }
+
+            _pendingInits.length = 0;
+        },
+
+        /**
+         * Finds the queued init for a component.
+         * @param {string} pacId
+         * @returns {number} Index in _pendingInits, or -1 when not queued
+         */
+        findPendingIndex(pacId) {
+            for (let i = 0; i < _pendingInits.length; i++) {
+                if (_pendingInits[i].pacId === pacId) {
+                    return i;
+                }
+            }
+
+            return -1;
+        },
+
+        /**
+         * Swallows errors from player.destroy() — the component is being torn down.
+         */
+        ignoreDestroyError() {
+        },
+
+        /**
+         * Forwards a rejected play() (e.g. PasswordError, PrivacyError) as MSG_VIDEO_ERROR.
+         * @param {string} pacId
+         * @param {Object} entry
+         * @param {Error} err
+         */
+        reportPlayRejection(pacId, entry, err) {
+            entry.pac.sendMessage(pacId, entry.msgConstants.MSG_VIDEO_ERROR, 0, 0, {
+                message: err.message ?? 'Play failed'
+            });
         },
 
         /**
@@ -644,14 +672,6 @@
          * @param {string} pacId
          */
         play(pacId) {
-            const playHandlers = {
-                onRejected(err) {
-                    entry.pac.sendMessage(pacId, entry.msgConstants.MSG_VIDEO_ERROR, 0, 0, {
-                        message: err.message ?? 'Play failed'
-                    });
-                }
-            };
-
             const entry = _registry.get(pacId);
 
             if (!entry) {
@@ -659,7 +679,7 @@
             }
 
             // Call the Vimeo SDK; forward errors to msgProc
-            entry.player.play().catch(playHandlers.onRejected);
+            entry.player.play().catch(pluginRuntime.reportPlayRejection.bind(pluginRuntime, pacId, entry));
         },
 
         /**
@@ -667,12 +687,6 @@
          * @param {string} pacId
          */
         pause(pacId) {
-            const pauseHandlers = {
-                onRejected(err) {
-                    console.warn('WakaVimeo: pause failed:', err);
-                }
-            };
-
             const entry = _registry.get(pacId);
 
             if (!entry) {
@@ -680,7 +694,7 @@
             }
 
             // Call the Vimeo SDK
-            entry.player.pause().catch(pauseHandlers.onRejected);
+            entry.player.pause().catch(console.warn.bind(console, 'WakaVimeo: pause failed:'));
         },
 
         /**
@@ -691,12 +705,6 @@
          * @param {number} time - Target time in seconds
          */
         seek(pacId, time) {
-            const seekHandlers = {
-                onRejected(err) {
-                    console.warn('WakaVimeo: seek failed:', err);
-                }
-            };
-
             const entry = _registry.get(pacId);
 
             if (!entry) {
@@ -708,7 +716,7 @@
             }
 
             // Call the Vimeo SDK; MSG_VIDEO_SEEK fires from the seeked event
-            entry.player.setCurrentTime(Math.max(0, time)).catch(seekHandlers.onRejected);
+            entry.player.setCurrentTime(Math.max(0, time)).catch(console.warn.bind(console, 'WakaVimeo: seek failed:'));
         },
 
         /**
@@ -719,12 +727,6 @@
          * @param {number} volume - Value between 0 (silent) and 100 (full)
          */
         setVolume(pacId, volume) {
-            const setVolumeHandlers = {
-                onRejected(err) {
-                    console.warn('WakaVimeo: setVolume failed:', err);
-                }
-            };
-
             const entry = _registry.get(pacId);
 
             if (!entry) {
@@ -734,7 +736,7 @@
             const clamped = Math.max(0, Math.min(100, volume));
 
             // Call the Vimeo SDK; MSG_VIDEO_VOLUME_CHANGE fires from the volumechange event
-            entry.player.setVolume(clamped / 100).catch(setVolumeHandlers.onRejected);
+            entry.player.setVolume(clamped / 100).catch(console.warn.bind(console, 'WakaVimeo: setVolume failed:'));
         },
 
         /**
@@ -744,12 +746,6 @@
          * @param {boolean} muted
          */
         setMuted(pacId, muted) {
-            const setMutedHandlers = {
-                onRejected(err) {
-                    console.warn('WakaVimeo: setMuted failed:', err);
-                }
-            };
-
             const entry = _registry.get(pacId);
 
             if (!entry) {
@@ -757,7 +753,7 @@
             }
 
             // Call the Vimeo SDK; MSG_VIDEO_VOLUME_CHANGE fires from the volumechange event
-            entry.player.setMuted(Boolean(muted)).catch(setMutedHandlers.onRejected);
+            entry.player.setMuted(Boolean(muted)).catch(console.warn.bind(console, 'WakaVimeo: setMuted failed:'));
         },
 
         /**
@@ -769,12 +765,6 @@
          * @param {number} rate
          */
         setPlaybackRate(pacId, rate) {
-            const setPlaybackRateHandlers = {
-                onRejected(err) {
-                    console.warn('WakaVimeo: setPlaybackRate failed:', err);
-                }
-            };
-
             const entry = _registry.get(pacId);
 
             if (!entry) {
@@ -790,7 +780,7 @@
             const clamped = Math.min(2, Math.max(0.5, rate));
 
             // Call the Vimeo SDK; MSG_VIDEO_RATE_CHANGE fires from the playbackratechange event
-            entry.player.setPlaybackRate(clamped).catch(setPlaybackRateHandlers.onRejected);
+            entry.player.setPlaybackRate(clamped).catch(console.warn.bind(console, 'WakaVimeo: setPlaybackRate failed:'));
         }
     };
 

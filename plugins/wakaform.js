@@ -107,20 +107,6 @@
         onFormChanged(event) {
             const state = this;
 
-            const onFormChangedHandlers = {
-                visitItem({key, container}) {
-                    // Prepend the abstraction key so wakaPAC resolves the path
-                    // from the component root, e.g. ['form', 'username', 'value'].
-                    container.dispatchEvent(new CustomEvent('pac:change', {
-                        detail: {
-                            path    : [key].concat(path),
-                            oldValue: oldValue,
-                            newValue: newValue
-                        }
-                    }));
-                }
-            };
-
             const { formId, path, oldValue, newValue } = event.detail;
 
             // Do nothing if the value did not change
@@ -136,7 +122,17 @@
             }
 
             // Notify all subscribers
-            subscribers.forEach(onFormChangedHandlers.visitItem);
+            for (const { key, container } of subscribers.values()) {
+                // Prepend the abstraction key so wakaPAC resolves the path
+                // from the component root, e.g. ['form', 'username', 'value'].
+                container.dispatchEvent(new CustomEvent('pac:change', {
+                    detail: {
+                        path    : [key].concat(path),
+                        oldValue: oldValue,
+                        newValue: newValue
+                    }
+                }));
+            }
         }
 
         createDescriptor() {
@@ -180,19 +176,15 @@
                  * @param {string} pacId
                  */
                 onComponentDestroyed(pacId) {
-                    const onComponentDestroyedHandlers = {
-                        visitItem(subscribers, formId) {
-                            subscribers.delete(pacId);
+                    for (const [formId, subscribers] of state._registry) {
+                        subscribers.delete(pacId);
 
-                            // Remove the form's subscriber map entirely once it has no listeners
-                            // to avoid accumulating empty maps for long-lived applications.
-                            if (subscribers.size === 0) {
-                                state._registry.delete(formId);
-                            }
+                        // Remove the form's subscriber map entirely once it has no listeners
+                        // to avoid accumulating empty maps for long-lived applications.
+                        if (subscribers.size === 0) {
+                            state._registry.delete(formId);
                         }
-                    };
-
-                    state._registry.forEach(onComponentDestroyedHandlers.visitItem);
+                    }
                 }
             };
         }
@@ -587,10 +579,6 @@
         reset() {
             const session = this;
 
-            const valueHandlers = {
-                everyCallback(fn) { return session._fieldValid[fn]; }
-            };
-
             for (const fieldName of Object.keys(session._fieldRules)) {
                 session._proxy[fieldName].value = session._initialValues[fieldName];
                 session._proxy[fieldName].dirty = false;
@@ -599,8 +587,22 @@
             }
 
             // Recompute form-level state from the refreshed cache.
-            session._proxy.valid = Object.keys(session._fieldRules).every(valueHandlers.everyCallback);
+            session._proxy.valid = session.allFieldsValid();
             session._proxy.dirty = false;
+        }
+
+        /**
+         * Checks the fieldValid cache for every field with rules.
+         * @returns {boolean} True when every field passed its rules
+         */
+        allFieldsValid() {
+            for (const fieldName of Object.keys(this._fieldRules)) {
+                if (!this._fieldValid[fieldName]) {
+                    return false;
+                }
+            }
+
+            return true;
         }
 
         values() {
@@ -851,17 +853,19 @@
     }
 
     In.prototype.validate = function validate (value) {
-        const validateHandlers = {
-            someCallback(item) { return item == value; }
-        };
-
         if (value === null || value === undefined || value === '') {
             return true;
         }
 
         // Use loose equality (==) to match PHP's in_array non-strict behaviour,
         // so numeric strings match numeric values and vice versa.
-        return this.allowed.some(validateHandlers.someCallback);
+        for (const item of this.allowed) {
+            if (item == value) {
+                return true;
+            }
+        }
+
+        return false;
     };
 
     // ─── WakaForm ─────────────────────────────────────────────────────────────────

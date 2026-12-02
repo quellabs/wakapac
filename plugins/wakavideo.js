@@ -408,10 +408,6 @@
          * @param {Object} entry
          */
         rafTick(pacId, video, entry) {
-            const rafTickHandlers = {
-                onAnimationFrame() { return pluginRuntime.rafTick(pacId, video, entry); }
-            };
-
             // Stop the loop if playback is no longer active
             if (video.paused || video.ended) {
                 entry.rafHandle = null;
@@ -426,7 +422,7 @@
             });
 
             // Schedule the next tick
-            entry.rafHandle = requestAnimationFrame(rafTickHandlers.onAnimationFrame.bind(this));
+            entry.rafHandle = requestAnimationFrame(pluginRuntime.rafTick.bind(pluginRuntime, pacId, video, entry));
         },
 
         /**
@@ -436,15 +432,23 @@
          * @param {Object} entry
          */
         startRaf(pacId, video, entry) {
-            const startRafHandlers = {
-                onAnimationFrame() { return pluginRuntime.rafTick(pacId, video, entry); }
-            };
-
             if (entry.rafHandle !== null) {
                 return;
             }
 
-            entry.rafHandle = requestAnimationFrame(startRafHandlers.onAnimationFrame.bind(this));
+            entry.rafHandle = requestAnimationFrame(pluginRuntime.rafTick.bind(pluginRuntime, pacId, video, entry));
+        },
+
+        /**
+         * Forwards a rejected video.play() (e.g. autoplay policy) as MSG_VIDEO_ERROR.
+         * @param {string} pacId
+         * @param {Object} entry
+         * @param {Error} err
+         */
+        reportPlayRejection(pacId, entry, err) {
+            entry.pac.sendMessage(pacId, entry.msgVideoError, 0, 0, {
+                message: err.message ?? ''
+            });
         },
 
         /**
@@ -568,14 +572,6 @@
          * @param {string} pacId
          */
         play(pacId) {
-            const playHandlers = {
-                onRejected(err) {
-                    entry.pac.sendMessage(pacId, entry.msgVideoError, 0, 0, {
-                        message: err.message ?? ''
-                    });
-                }
-            };
-
             const entry = _registry.get(pacId);
 
             if (!entry) {
@@ -583,7 +579,7 @@
             }
 
             // Call the video API; catch autoplay policy rejections and forward to msgProc
-            entry.video.play().catch(playHandlers.onRejected.bind(this));
+            entry.video.play().catch(pluginRuntime.reportPlayRejection.bind(pluginRuntime, pacId, entry));
         },
 
         /**
@@ -718,13 +714,9 @@
 
             // Lazy-create the metadata track on first use
             if (!entry.cueTrack) {
-                const addCueHandlers = {
-                    cueChangeHandler() { return pluginRuntime.onCueChange(pacId, entry); }
-                };
-
                 entry.cueTrack = entry.video.addTextTrack('metadata', 'waka-cues', 'zxx');
                 entry.cueTrack.mode = 'hidden';
-                entry.cueChangeHandler = addCueHandlers.cueChangeHandler.bind(this);
+                entry.cueChangeHandler = pluginRuntime.onCueChange.bind(pluginRuntime, pacId, entry);
                 entry.cueTrack.addEventListener('cuechange', entry.cueChangeHandler);
             }
 

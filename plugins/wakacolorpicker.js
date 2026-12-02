@@ -308,6 +308,45 @@
             return state.createDescriptor();
         }
 
+        /**
+         * Pushes a color picked in the widget into the abstraction and notifies
+         * the component. Bound per component as the picker's onChange callback.
+         * @param {object} abstraction - The reactive component abstraction.
+         * @param {string} pacId       - The component's unique PAC identifier.
+         * @param {string} hex         - Picked color as '#rrggbb'.
+         */
+        onColorChanged(abstraction, pacId, hex) {
+            // Push the new color into the reactive abstraction so DOM bindings
+            // and any data-pac-bind expressions on 'value' update automatically
+            abstraction.value = hex;
+
+            // Notify the component via the WakaPAC message system
+            if (typeof this._pac?.sendMessage === 'function') {
+                this._pac.sendMessage(pacId, MSG_COLOR_CHANGED, window.WakaColorPicker.hexToColorRef(hex.slice(1)), 0, { hex });
+            }
+        }
+
+        /**
+         * Listens for external changes to abstraction.value.
+         * WakaPAC fires 'pac:change' on the container element whenever a
+         * reactive property is set. We filter for path[0] === 'value' and
+         * forward valid hex values into the widget.
+         *
+         * @param {string} pacId - The component's unique PAC identifier.
+         * @param {CustomEvent} e - pac:change event with detail.path and detail.newValue.
+         */
+        onPacChange(pacId, e) {
+            if (e.detail?.path?.[0] !== 'value') {
+                return;
+            }
+
+            const hex = window.WakaColorPicker.normalizeHex(e.detail.newValue);
+
+            if (hex) {
+                _pickers.get(pacId)?.setColor(hex);
+            }
+        }
+
         createDescriptor() {
             const state = this;
 
@@ -329,30 +368,6 @@
                  * @param {object} config      - The component configuration object.
                  */
                 onComponentCreated(abstraction, pacId, _config) {
-                    const componentLifecycleHandlers = {
-                        unlistenChange() { return container.removeEventListener('pac:change', componentLifecycle.onPacChange); }
-                    };
-
-                    const componentLifecycle = {
-                        /**
-                         * Listens for external changes to abstraction.value.
-                         * WakaPAC fires 'pac:change' on the container element whenever a
-                         * reactive property is set. We filter for path[0] === 'value' and
-                         * forward valid hex values into the widget.
-                         *
-                         * @param {CustomEvent} e - pac:change event with detail.path and detail.newValue.
-                         */
-                        onPacChange(e) {
-                            if (e.detail?.path?.[0] === 'value') {
-                                const hex = window.WakaColorPicker.normalizeHex(e.detail.newValue);
-
-                                if (hex) {
-                                    _pickers.get(pacId)?.setColor(hex);
-                                }
-                            }
-                        }
-                    };
-
                     const container = state._pac.getContainerByPacId(pacId);
 
                     if (!container) {
@@ -380,26 +395,19 @@
 
                     // Store the picker handle in the module-level map, keyed by pacId
                     _pickers.set(pacId, pluginRuntime.bindPicker(input, {
-                        onChange(hex) {
-                            // Push the new color into the reactive abstraction so DOM bindings
-                            // and any data-pac-bind expressions on 'value' update automatically
-                            abstraction.value = hex;
-
-                            // Notify the component via the WakaPAC message system
-                            if (typeof state._pac?.sendMessage === 'function') {
-                                state._pac.sendMessage(pacId, MSG_COLOR_CHANGED, window.WakaColorPicker.hexToColorRef(hex.slice(1)), 0, { hex });
-                            }
-                        }
+                        onChange: state.onColorChanged.bind(state, abstraction, pacId)
                     }));
 
                     // Seed abstraction.value with the initial color from the widget
                     abstraction.value = _pickers.get(pacId).getColor();
 
                     // Listen to change events
-                    container.addEventListener('pac:change', componentLifecycle.onPacChange);
+                    const onPacChange = state.onPacChange.bind(state, pacId);
+
+                    container.addEventListener('pac:change', onPacChange);
 
                     // Store the unlisten function in the module-level map, keyed by pacId
-                    _unlisteners.set(pacId, componentLifecycleHandlers.unlistenChange.bind(this));
+                    _unlisteners.set(pacId, container.removeEventListener.bind(container, 'pac:change', onPacChange));
                 },
 
                 /**
@@ -465,18 +473,6 @@
          * @returns {string[]} Array of 10 hex strings (stops 50–900) without '#'.
          */
         generateGradient(hex) {
-            const generateGradientHandlers = {
-                createGradientStop(stop, i) {
-                    // preserve exact base color at midpoint
-                    if (stop === 500) {
-                        return hex;
-                    }
-
-                    const { r, g, b } = window.WakaColorPicker.hslToRgb(hsl.H, Math.min(hsl.S, 100), dist[i + 1]);
-                    return window.WakaColorPicker.rgbToHex(r, g, b);
-                }
-            };
-
             // Return a copy of the preset so callers can't mutate the cached array
             const preset = _presetIndex.get(hex);
 
@@ -491,7 +487,21 @@
 
             // Map stops 50–900 (STOPS without first and last synthetic entries).
             // i+1 aligns each stop to the correct dist[] index after the slice.
-            return STOPS.slice(1, -1).map(generateGradientHandlers.createGradientStop.bind(this));
+            const stops = STOPS.slice(1, -1);
+            const gradient = [];
+
+            for (let i = 0; i < stops.length; i++) {
+                // preserve exact base color at midpoint
+                if (stops[i] === 500) {
+                    gradient.push(hex);
+                    continue;
+                }
+
+                const { r, g, b } = window.WakaColorPicker.hslToRgb(hsl.H, Math.min(hsl.S, 100), dist[i + 1]);
+                gradient.push(window.WakaColorPicker.rgbToHex(r, g, b));
+            }
+
+            return gradient;
         },
 
         /**

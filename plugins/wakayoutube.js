@@ -175,13 +175,9 @@
                  * @param {string} pacId
                  */
                 onComponentDestroyed(pacId) {
-                    const onComponentDestroyedHandlers = {
-                        findIndexCallback(p) { return p.pacId === pacId; }
-                    };
-
                     // If destroyed while still waiting for the API, pull it from
                     // the queue so createPlayer is never called for it.
-                    const pendingIndex = _pendingInits.findIndex(onComponentDestroyedHandlers.findIndexCallback.bind(this));
+                    const pendingIndex = pluginRuntime.findPendingIndex(pacId);
 
                     if (pendingIndex !== -1) {
                         _pendingInits.splice(pendingIndex, 1);
@@ -213,49 +209,6 @@
          * Chains onto any pre-existing onYouTubeIframeAPIReady the page may have set.
          */
         ensureApiLoaded() {
-            const ensureApiLoadedHandlers = {
-                onerror() {
-                    // Script failed to load (network error, CSP block, etc.).
-                    // Notify each queued component via MSG_VIDEO_ERROR so msgProc can
-                    // react rather than silently waiting forever.
-                    for (const pending of _pendingInits) {
-                        pending.pac.sendMessage(
-                            pending.pacId,
-                            pending.msgConstants.MSG_VIDEO_ERROR,
-                            0, 0,
-                            {message: 'YouTube IFrame API failed to load'}
-                        );
-                    }
-
-                    _pendingInits.length = 0;
-                },
-
-                onYouTubeIframeAPIReady() {
-                    // Honour any pre-existing ready callback first so that scripts which
-                    // registered before us complete their initialization before we start
-                    // constructing players. Initialization ordering is preserved.
-                    if (typeof existing === 'function') {
-                        existing();
-                    }
-
-                    _apiReady = true;
-
-                    // Drain the queue of components that were created before the API loaded.
-                    for (const pending of _pendingInits) {
-                        pluginRuntime.createPlayer(
-                            pending.abstraction,
-                            pending.pacId,
-                            pending.videoId,
-                            pending.pac,
-                            pending.msgConstants,
-                            pending.playerVars
-                        );
-                    }
-
-                    _pendingInits.length = 0;
-                }
-            };
-
             // Already injected; the ready callback will fire in due course.
             if (document.getElementById('waka-youtube-api-script')) {
                 return;
@@ -264,15 +217,78 @@
             // Create a player
             const existing = window.onYouTubeIframeAPIReady;
 
-            window.onYouTubeIframeAPIReady = ensureApiLoadedHandlers.onYouTubeIframeAPIReady;
+            window.onYouTubeIframeAPIReady = pluginRuntime.onApiReady.bind(pluginRuntime, existing);
 
             const tag = document.createElement('script');
             tag.id = 'waka-youtube-api-script';
             tag.src = 'https://www.youtube.com/iframe_api';
 
-            tag.onerror = ensureApiLoadedHandlers.onerror;
+            tag.onerror = pluginRuntime.onApiScriptError;
 
             (document.head ?? document.body).appendChild(tag);
+        },
+
+        /**
+         * Global onYouTubeIframeAPIReady replacement: runs any pre-existing ready
+         * callback, then constructs every queued player.
+         * @param {Function|undefined} existing - The page's previous ready callback
+         */
+        onApiReady(existing) {
+            // Honour any pre-existing ready callback first so that scripts which
+            // registered before us complete their initialization before we start
+            // constructing players. Initialization ordering is preserved.
+            if (typeof existing === 'function') {
+                existing();
+            }
+
+            _apiReady = true;
+
+            // Drain the queue of components that were created before the API loaded.
+            for (const pending of _pendingInits) {
+                pluginRuntime.createPlayer(
+                    pending.abstraction,
+                    pending.pacId,
+                    pending.videoId,
+                    pending.pac,
+                    pending.msgConstants,
+                    pending.playerVars
+                );
+            }
+
+            _pendingInits.length = 0;
+        },
+
+        /**
+         * Script failed to load (network error, CSP block, etc.).
+         * Notifies each queued component via MSG_VIDEO_ERROR so msgProc can
+         * react rather than silently waiting forever.
+         */
+        onApiScriptError() {
+            for (const pending of _pendingInits) {
+                pending.pac.sendMessage(
+                    pending.pacId,
+                    pending.msgConstants.MSG_VIDEO_ERROR,
+                    0, 0,
+                    {message: 'YouTube IFrame API failed to load'}
+                );
+            }
+
+            _pendingInits.length = 0;
+        },
+
+        /**
+         * Finds the queued init for a component.
+         * @param {string} pacId
+         * @returns {number} Index in _pendingInits, or -1 when not queued
+         */
+        findPendingIndex(pacId) {
+            for (let i = 0; i < _pendingInits.length; i++) {
+                if (_pendingInits[i].pacId === pacId) {
+                    return i;
+                }
+            }
+
+            return -1;
         },
 
         /**
@@ -282,10 +298,6 @@
          * @param {Object} entry
          */
         rafTick(pacId, entry) {
-            const rafTickHandlers = {
-                onAnimationFrame() { return pluginRuntime.rafTick(pacId, entry); }
-            };
-
             // Stop the loop if it was cancelled
             if (entry.rafHandle === null) {
                 return;
@@ -299,7 +311,7 @@
             });
 
             // Schedule the next tick
-            entry.rafHandle = requestAnimationFrame(rafTickHandlers.onAnimationFrame.bind(this));
+            entry.rafHandle = requestAnimationFrame(pluginRuntime.rafTick.bind(pluginRuntime, pacId, entry));
         },
 
         /**
@@ -308,15 +320,11 @@
          * @param {Object} entry
          */
         startPolling(pacId, entry) {
-            const startPollingHandlers = {
-                onAnimationFrame() { return pluginRuntime.rafTick(pacId, entry); }
-            };
-
             if (entry.rafHandle !== null) {
                 return;
             }
 
-            entry.rafHandle = requestAnimationFrame(startPollingHandlers.onAnimationFrame.bind(this));
+            entry.rafHandle = requestAnimationFrame(pluginRuntime.rafTick.bind(pluginRuntime, pacId, entry));
         },
 
         /**
@@ -465,16 +473,31 @@
                 videoId,
                 playerVars,
                 events: {
-                    onStateChange(event) {
-                        pluginRuntime.onStateChange(pacId, entry, event.data);
-                    },
-                    onError(event) {
-                        // Notify msgProc
-                        pac.sendMessage(pacId, msgConstants.MSG_VIDEO_ERROR, event.data, 0, {
-                            message: YT_ERROR_MESSAGES[event.data] ?? 'Unknown YouTube error'
-                        });
-                    }
+                    onStateChange: pluginRuntime.onPlayerStateChange.bind(pluginRuntime, pacId, entry),
+                    onError      : pluginRuntime.onPlayerError.bind(pluginRuntime, pacId, entry)
                 }
+            });
+        },
+
+        /**
+         * YT.Player onStateChange event: forwards the new state. Bound per player.
+         * @param {string} pacId
+         * @param {Object} entry
+         * @param {Object} event - YT event carrying the new state in event.data
+         */
+        onPlayerStateChange(pacId, entry, event) {
+            pluginRuntime.onStateChange(pacId, entry, event.data);
+        },
+
+        /**
+         * YT.Player onError event: notifies msgProc. Bound per player.
+         * @param {string} pacId
+         * @param {Object} entry
+         * @param {Object} event - YT event carrying the error code in event.data
+         */
+        onPlayerError(pacId, entry, event) {
+            entry.pac.sendMessage(pacId, entry.msgConstants.MSG_VIDEO_ERROR, event.data, 0, {
+                message: YT_ERROR_MESSAGES[event.data] ?? 'Unknown YouTube error'
             });
         }
     };

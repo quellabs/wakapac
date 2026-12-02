@@ -171,14 +171,8 @@
                  * @param {string} pacId
                  */
                 onComponentDestroyed(pacId) {
-                    const onComponentDestroyedHandlers = {
-                        findIndexCallback(p) {
-                            return p.pacId === pacId;
-                        }
-                    };
-
                     // Pull from the pending queue if destroyed before script loaded.
-                    const pendingIndex = _pendingInits.findIndex(onComponentDestroyedHandlers.findIndexCallback);
+                    const pendingIndex = pluginRuntime.findPendingIndex(pacId);
 
                     if (pendingIndex !== -1) {
                         _pendingInits.splice(pendingIndex, 1);
@@ -210,6 +204,146 @@
         }
     }
 
+    /** Forwards the events of one CKEditor 4 instance to its component as messages. */
+    class CKEditor4Events {
+        constructor(pac, pacId, editor, msgConstants) {
+            this._pac = pac;
+            this._pacId = pacId;
+            this._editor = editor;
+            this._msgConstants = msgConstants;
+
+            this.onInstanceReady = this.onInstanceReady.bind(this);
+            this.onChange = this.onChange.bind(this);
+            this.onKey = this.onKey.bind(this);
+            this.onBeforePaste = this.onBeforePaste.bind(this);
+            this.onAfterPaste = this.onAfterPaste.bind(this);
+            this.onFocus = this.onFocus.bind(this);
+            this.onBlur = this.onBlur.bind(this);
+        }
+
+        attach() {
+            const editor = this._editor;
+
+            // Message when CKEditor is ready to go
+            editor.on('instanceReady', this.onInstanceReady);
+
+            // Fires for toolbar actions, programmatic changes, and committed edits.
+            editor.on('change', this.onChange);
+
+            // CKEditor 4's 'key' event fires before the editable DOM is updated.
+            // pac.postMessage defers delivery asynchronously so getData() reads the
+            // committed post-keystroke content.
+            // MSG_INPUT signals an in-progress edit, consistent with how WakaPAC uses
+            // it on native inputs. MSG_CHANGE will follow once CKEditor commits.
+            editor.on('key', this.onKey);
+
+            // beforePaste fires before CKEditor inserts the pasted content, allowing
+            // msgProc to cancel the paste by returning false.
+            //
+            // CKEditor 4's beforePaste event does not expose the native ClipboardEvent,
+            // so the full clipboard payload (text/plain, rtf, files, uris) is not
+            // accessible. We populate what CKEditor does provide: evt.data.dataValue
+            // is the processed HTML paste content. All other detail fields are empty.
+            // The domEvent is present only when the paste was triggered by the user
+            // (not programmatic), so modifier keys are extracted defensively.
+            editor.on('beforePaste', this.onBeforePaste);
+
+            // afterPaste fires once the paste pipeline has completed and the content
+            // is in the editor. Mirrors the MSG_INPUT_COMPLETE that fires on blur so
+            // that paste is treated as a completed input operation, consistent with
+            // WakaPAC's documented behaviour for native elements.
+            editor.on('afterPaste', this.onAfterPaste);
+
+            // Message sent when editor gets focus
+            editor.on('focus', this.onFocus);
+
+            // Message sent when editor loses focus
+            editor.on('blur', this.onBlur);
+        }
+
+        onInstanceReady() {
+            const value = this._editor.getData();
+            this._pac.sendMessage(this._pacId, this._msgConstants.MSG_EDITOR_READY, 0, 0, { value });
+        }
+
+        onChange() {
+            const value = this._editor.getData();
+            this._pac.sendMessage(this._pacId, this._pac.MSG_CHANGE, 0, 0, { value });
+        }
+
+        onKey() {
+            this._pac.postMessage(this._pacId, this._pac.MSG_INPUT, 0, 0, { value: this._editor.getData() });
+        }
+
+        onBeforePaste(evt) {
+            const pac = this._pac;
+
+            if (!_registry.has(this._pacId)) {
+                return;
+            }
+
+            const domEvent = evt.data.domEvent?.$ ?? null;
+            const html    = evt.data.dataValue ?? '';
+
+            // Strip tags to derive a plain-text equivalent from the HTML payload.
+            // CKEditor 4 does not expose the native ClipboardEvent, so this is
+            // the closest approximation available.
+            const tmp = document.createElement('div');
+            tmp.innerHTML = html;
+            const plain = tmp.textContent ?? tmp.innerText ?? '';
+
+            const detail = {
+                'text/plain'   : plain,
+                'text/html'    : html,
+                'text/rtf'     : '',
+                'text/uri-list': '',
+                uris           : [],
+                files          : [],
+                types          : html ? ['text/html'] : []
+            };
+
+            const result = pac.sendMessage(
+                this._pacId,
+                pac.MSG_PASTE,
+                domEvent
+                    ? (domEvent.ctrlKey  ? pac.MK_CONTROL : 0) |
+                      (domEvent.shiftKey ? pac.MK_SHIFT   : 0) |
+                      (domEvent.altKey   ? pac.MK_ALT     : 0)
+                    : 0,
+                plain.length,
+                detail
+            );
+
+            if (result === false) {
+                evt.cancel();
+            }
+        }
+
+        onAfterPaste() {
+            if (!_registry.has(this._pacId)) {
+                return;
+            }
+
+            const value = this._editor.getData();
+            this._pac.sendMessage(this._pacId, this._pac.MSG_INPUT_COMPLETE, 0, 0, { value });
+        }
+
+        onFocus() {
+            this._pac.sendMessage(this._pacId, this._pac.MSG_SETFOCUS, 0, 0);
+        }
+
+        onBlur() {
+            // Sync value on blur — this is the point at which CKEditor 4 also
+            // updates the source textarea, so the two are always consistent.
+            const value = this._editor.getData();
+
+            // MSG_INPUT_COMPLETE signals that editing is done for this interaction,
+            // then MSG_KILLFOCUS signals the loss of focus itself.
+            this._pac.sendMessage(this._pacId, this._pac.MSG_INPUT_COMPLETE, 0, 0, { value });
+            this._pac.sendMessage(this._pacId, this._pac.MSG_KILLFOCUS, 0, 0);
+        }
+    }
+
     const pluginRuntime = {
         /**
          * Injects the CKEditor 4 script tag and drains the pending queue once it
@@ -217,35 +351,6 @@
          * If window.CKEDITOR already exists, drains the queue immediately.
          */
         ensureApiLoaded() {
-            const ensureApiLoadedHandlers = {
-                onerror() {
-                    for (const pending of _pendingInits) {
-                        pending.pac.sendMessage(
-                            pending.pacId,
-                            pending.msgConstants.MSG_EDITOR_ERROR,
-                            0, 0,
-                            {
-                                message: 'CKEditor 4 script failed to load'
-                            }
-                        );
-                    }
-
-                    _pendingInits.length = 0;
-                },
-
-                onload() {
-                    // Suppress the "this version is not secure" console warning when
-                    // explicitly opted in. Only applied for the free build — the LTS
-                    // build does not emit this warning.
-                    if (_suppressVersionCheck) {
-                        CKEDITOR.config.versionCheck = false;
-                    }
-
-                    _apiReady = true;
-                    pluginRuntime.drainPendingInits();
-                }
-            };
-
             // CKEditor is already on the page (loaded externally or previously injected).
             if (window.CKEDITOR) {
                 _apiReady = true;
@@ -264,12 +369,60 @@
 
             // CKEditor 4 is synchronous — CKEDITOR is available immediately after
             // the script executes, so no further readiness polling is needed.
-            tag.onload = ensureApiLoadedHandlers.onload;
+            tag.onload = pluginRuntime.onScriptLoad;
 
             // Error handling when CKEditor couldn't be loaded
-            tag.onerror = ensureApiLoadedHandlers.onerror;
+            tag.onerror = pluginRuntime.onScriptError;
 
             (document.head ?? document.body).appendChild(tag);
+        },
+
+        /**
+         * Marks the API ready once the CKEditor 4 script has loaded and drains the queue.
+         */
+        onScriptLoad() {
+            // Suppress the "this version is not secure" console warning when
+            // explicitly opted in. Only applied for the free build — the LTS
+            // build does not emit this warning.
+            if (_suppressVersionCheck) {
+                CKEDITOR.config.versionCheck = false;
+            }
+
+            _apiReady = true;
+            pluginRuntime.drainPendingInits();
+        },
+
+        /**
+         * Reports a failed script load to every queued component and clears the queue.
+         */
+        onScriptError() {
+            for (const pending of _pendingInits) {
+                pending.pac.sendMessage(
+                    pending.pacId,
+                    pending.msgConstants.MSG_EDITOR_ERROR,
+                    0, 0,
+                    {
+                        message: 'CKEditor 4 script failed to load'
+                    }
+                );
+            }
+
+            _pendingInits.length = 0;
+        },
+
+        /**
+         * Finds the queued init for a component.
+         * @param {string} pacId
+         * @returns {number} Index in _pendingInits, or -1 when not queued
+         */
+        findPendingIndex(pacId) {
+            for (let i = 0; i < _pendingInits.length; i++) {
+                if (_pendingInits[i].pacId === pacId) {
+                    return i;
+                }
+            }
+
+            return -1;
         },
 
         /**
@@ -300,88 +453,6 @@
          * @param {Object} editorConfig - Merged plugin-level and per-instance config
          */
         createEditor(abstraction, pacId, pac, msgConstants, editorConfig) {
-            const createEditorHandlers = {
-                onBlur() {
-                    // Sync value on blur — this is the point at which CKEditor 4 also
-                    // updates the source textarea, so the two are always consistent.
-                    const value = editor.getData();
-
-                    // MSG_INPUT_COMPLETE signals that editing is done for this interaction,
-                    // then MSG_KILLFOCUS signals the loss of focus itself.
-                    pac.sendMessage(pacId, pac.MSG_INPUT_COMPLETE, 0, 0, { value });
-                    pac.sendMessage(pacId, pac.MSG_KILLFOCUS, 0, 0);
-                },
-
-                onFocus() {
-                    pac.sendMessage(pacId, pac.MSG_SETFOCUS, 0, 0);
-                },
-
-                onAfterPaste() {
-                    if (!_registry.has(pacId)) {
-                        return;
-                    }
-
-                    const value = editor.getData();
-                    pac.sendMessage(pacId, pac.MSG_INPUT_COMPLETE, 0, 0, { value });
-                },
-
-                onBeforePaste(evt) {
-                    if (!_registry.has(pacId)) {
-                        return;
-                    }
-
-                    const domEvent = evt.data.domEvent?.$ ?? null;
-                    const html    = evt.data.dataValue ?? '';
-
-                    // Strip tags to derive a plain-text equivalent from the HTML payload.
-                    // CKEditor 4 does not expose the native ClipboardEvent, so this is
-                    // the closest approximation available.
-                    const tmp = document.createElement('div');
-                    tmp.innerHTML = html;
-                    const plain = tmp.textContent ?? tmp.innerText ?? '';
-
-                    const detail = {
-                        'text/plain'   : plain,
-                        'text/html'    : html,
-                        'text/rtf'     : '',
-                        'text/uri-list': '',
-                        uris           : [],
-                        files          : [],
-                        types          : html ? ['text/html'] : []
-                    };
-
-                    const result = pac.sendMessage(
-                        pacId,
-                        pac.MSG_PASTE,
-                        domEvent
-                            ? (domEvent.ctrlKey  ? pac.MK_CONTROL : 0) |
-                                                                                                                                       (domEvent.shiftKey ? pac.MK_SHIFT   : 0) |
-                                                                                                                                       (domEvent.altKey   ? pac.MK_ALT     : 0)
-                            : 0,
-                        plain.length,
-                        detail
-                    );
-
-                    if (result === false) {
-                        evt.cancel();
-                    }
-                },
-
-                onKey() {
-                    pac.postMessage(pacId, pac.MSG_INPUT, 0, 0, { value: editor.getData() });
-                },
-
-                onChange() {
-                    const value = editor.getData();
-                    pac.sendMessage(pacId, pac.MSG_CHANGE, 0, 0, { value });
-                },
-
-                onInstanceReady() {
-                    const value = editor.getData();
-                    pac.sendMessage(pacId, msgConstants.MSG_EDITOR_READY, 0, 0, { value });
-                }
-            };
-
             // Fetch the container
             const container = pac.getContainerByPacId(pacId);
 
@@ -411,41 +482,7 @@
             const editor = CKEDITOR.replace(textarea, editorConfig);
             entry.editor = editor;
 
-            // Message when CKEditor is ready to go
-            editor.on('instanceReady', createEditorHandlers.onInstanceReady);
-
-            // Fires for toolbar actions, programmatic changes, and committed edits.
-            editor.on('change', createEditorHandlers.onChange);
-
-            // CKEditor 4's 'key' event fires before the editable DOM is updated.
-            // pac.postMessage defers delivery asynchronously so getData() reads the
-            // committed post-keystroke content.
-            // MSG_INPUT signals an in-progress edit, consistent with how WakaPAC uses
-            // it on native inputs. MSG_CHANGE will follow once CKEditor commits.
-            editor.on('key', createEditorHandlers.onKey);
-
-            // beforePaste fires before CKEditor inserts the pasted content, allowing
-            // msgProc to cancel the paste by returning false.
-            //
-            // CKEditor 4's beforePaste event does not expose the native ClipboardEvent,
-            // so the full clipboard payload (text/plain, rtf, files, uris) is not
-            // accessible. We populate what CKEditor does provide: evt.data.dataValue
-            // is the processed HTML paste content. All other detail fields are empty.
-            // The domEvent is present only when the paste was triggered by the user
-            // (not programmatic), so modifier keys are extracted defensively.
-            editor.on('beforePaste', createEditorHandlers.onBeforePaste);
-
-            // afterPaste fires once the paste pipeline has completed and the content
-            // is in the editor. Mirrors the MSG_INPUT_COMPLETE that fires on blur so
-            // that paste is treated as a completed input operation, consistent with
-            // WakaPAC's documented behaviour for native elements.
-            editor.on('afterPaste', createEditorHandlers.onAfterPaste);
-
-            // Message sent when editor gets focus
-            editor.on('focus', createEditorHandlers.onFocus);
-
-            // Message sent when editor loses focus
-            editor.on('blur', createEditorHandlers.onBlur);
+            new CKEditor4Events(pac, pacId, editor, msgConstants).attach();
         },
 
         /**
