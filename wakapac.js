@@ -2089,10 +2089,8 @@
                     deltaMode: event.deltaMode  // Unit mode (pixels, lines, pages)
                 }, wParam);
             }, {
-                // Explicit passive: false is required. Chrome defaults document/window wheel
-                // listeners to passive when omitted, preventing preventDefault(). msgProc blocks
-                // page scrolling for MSG_MOUSEWHEEL (e.g. Ctrl+Wheel zoom) by returning false or
-                // calling event.preventDefault(); both end in preventDefault() on this event.
+                // Chrome defaults document wheel listeners to passive; passive: false lets
+                // msgProc block scrolling (return false or event.preventDefault()).
                 passive: false
             });
         },
