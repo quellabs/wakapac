@@ -77,6 +77,13 @@
     const MSG_PLUGIN = globalThis.wakaPAC?.MSG_PLUGIN ?? 0x2000;
 
     // =========================================================================
+    // MESSAGES
+    // =========================================================================
+
+    const MSG_EDITOR_READY = MSG_PLUGIN + 0x500;
+    const MSG_EDITOR_ERROR = MSG_PLUGIN + 0x501;
+
+    // =========================================================================
     // CKEditor 5 script bootstrap
     // =========================================================================
     // The modern CKEditor 5 CDN (v42+) ships a single UMD bundle at:
@@ -549,8 +556,8 @@
 
     window.WakaCKEditor = {
         // Message IDs are available before wakaPAC.use(), relative to MSG_PLUGIN.
-        MSG_EDITOR_READY: MSG_PLUGIN + 0x500,
-        MSG_EDITOR_ERROR: MSG_PLUGIN + 0x501,
+        MSG_EDITOR_READY: MSG_EDITOR_READY,
+        MSG_EDITOR_ERROR: MSG_EDITOR_ERROR,
 
 
         /**

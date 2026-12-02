@@ -558,7 +558,9 @@
         document.head.appendChild(style);
     }
 
-    // ─── Plugin ───────────────────────────────────────────────────────────────
+    // =========================================================================
+    // MESSAGES
+    // =========================================================================
 
     /**
      * WakaPAC message constant fired when the user picks a color.
@@ -568,6 +570,8 @@
      * @type {number}
      */
     const MSG_COLOR_CHANGED = MSG_PLUGIN + 0x600;
+
+    // ─── Plugin ───────────────────────────────────────────────────────────────
 
     window.WakaColorPicker = {
 
