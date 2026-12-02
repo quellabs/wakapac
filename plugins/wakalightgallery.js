@@ -134,85 +134,6 @@
         createGallery(pacId, galleryConfig) {
             const state = this;
 
-            const createGalleryHandlers = {
-                onLgAfterSlide(event) {
-                    // Check if pacId is registered
-                    if (!_registry.has(pacId)) {
-                        return;
-                    }
-
-                    // Extract details
-                    const { index, prevIndex } = event.detail;
-
-                    // Send event to container
-                    state._pac.sendMessage(pacId, state._MSG_AFTER_SLIDE, index, prevIndex, { index, prevIndex });
-                },
-
-                onLgBeforeSlide(event) {
-                    // Check if pacId is registered
-                    if (!_registry.has(pacId)) {
-                        return;
-                    }
-
-                    // Extract details
-                    const { index, prevIndex } = event.detail;
-
-                    // Send event to container
-                    state._pac.sendMessage(pacId, state._MSG_BEFORE_SLIDE, index, prevIndex, { index, prevIndex });
-                },
-
-                onLgAfterClose() {
-                    // Check if pacId is registered
-                    if (!_registry.has(pacId)) {
-                        return;
-                    }
-
-                    // Send event to container
-                    state._pac.sendMessage(pacId, state._MSG_AFTER_CLOSE, 0, 0);
-                },
-
-                onLgBeforeClose() {
-                    // Check if pacId is registered
-                    if (!_registry.has(pacId)) {
-                        return;
-                    }
-
-                    // Send event to container
-                    state._pac.sendMessage(pacId, state._MSG_BEFORE_CLOSE, 0, 0);
-                },
-
-                onLgAfterOpen() {
-                    // Check if pacId is registered
-                    if (!_registry.has(pacId)) {
-                        return;
-                    }
-
-                    // Send event to container
-                    state._pac.sendMessage(pacId, state._MSG_AFTER_OPEN, 0, 0);
-                },
-
-                onLgBeforeOpen() {
-                    // Check if pacId is registered
-                    if (!_registry.has(pacId)) {
-                        return;
-                    }
-
-                    // Send event to container
-                    state._pac.sendMessage(pacId, state._MSG_BEFORE_OPEN, 0, 0);
-                },
-
-                onLgInit(event) {
-                    // Add pacId to registry
-                    _registry.set(pacId, {
-                        pac     : state._pac,
-                        instance: event.detail.instance
-                    });
-
-                    // Send event to container
-                    state._pac.sendMessage(pacId, state._MSG_GALLERY_READY, 0, 0);
-                }
-            };
-
             const container = state._pac.getContainerByPacId(pacId);
 
             if (!container) {
@@ -223,24 +144,92 @@
             // Attach DOM event listeners BEFORE calling lightGallery() so that
             // lgInit (fired synchronously during init) is not missed.
             // -----------------------------------------------------------------
-            container.addEventListener('lgInit', createGalleryHandlers.onLgInit);
+            container.addEventListener('lgInit', state.onGalleryInit.bind(state, pacId));
 
-            container.addEventListener('lgBeforeOpen', createGalleryHandlers.onLgBeforeOpen);
+            container.addEventListener('lgBeforeOpen', state.forwardGalleryEvent.bind(state, pacId, state._MSG_BEFORE_OPEN));
 
-            container.addEventListener('lgAfterOpen', createGalleryHandlers.onLgAfterOpen);
+            container.addEventListener('lgAfterOpen', state.forwardGalleryEvent.bind(state, pacId, state._MSG_AFTER_OPEN));
 
-            container.addEventListener('lgBeforeClose', createGalleryHandlers.onLgBeforeClose);
+            container.addEventListener('lgBeforeClose', state.forwardGalleryEvent.bind(state, pacId, state._MSG_BEFORE_CLOSE));
 
-            container.addEventListener('lgAfterClose', createGalleryHandlers.onLgAfterClose);
+            container.addEventListener('lgAfterClose', state.forwardGalleryEvent.bind(state, pacId, state._MSG_AFTER_CLOSE));
 
-            container.addEventListener('lgBeforeSlide', createGalleryHandlers.onLgBeforeSlide);
+            container.addEventListener('lgBeforeSlide', state.forwardSlideEvent.bind(state, pacId, state._MSG_BEFORE_SLIDE));
 
-            container.addEventListener('lgAfterSlide', createGalleryHandlers.onLgAfterSlide);
+            container.addEventListener('lgAfterSlide', state.forwardSlideEvent.bind(state, pacId, state._MSG_AFTER_SLIDE));
 
             // -----------------------------------------------------------------
             // Initialize lightGallery.
             // -----------------------------------------------------------------
             window.lightGallery(container, galleryConfig);
+        }
+
+        /**
+         * Registers the lightGallery instance once it has initialized and
+         * reports MSG_GALLERY_READY. Bound per component.
+         * @param {string} pacId
+         * @param {CustomEvent} event - lgInit event carrying detail.instance
+         */
+        onGalleryInit(pacId, event) {
+            // Add pacId to registry
+            _registry.set(pacId, {
+                pac     : this._pac,
+                instance: event.detail.instance
+            });
+
+            // Send event to container
+            this._pac.sendMessage(pacId, this._MSG_GALLERY_READY, 0, 0);
+        }
+
+        /**
+         * Forwards an open/close lifecycle event as a message. Bound per
+         * component and message.
+         * @param {string} pacId
+         * @param {number} message - Message ID to send
+         */
+        forwardGalleryEvent(pacId, message) {
+            // Check if pacId is registered
+            if (!_registry.has(pacId)) {
+                return;
+            }
+
+            // Send event to container
+            this._pac.sendMessage(pacId, message, 0, 0);
+        }
+
+        /**
+         * Forwards a slide event as a message with the slide indexes. Bound
+         * per component and message.
+         * @param {string} pacId
+         * @param {number} message - Message ID to send
+         * @param {CustomEvent} event - lgBeforeSlide/lgAfterSlide event
+         */
+        forwardSlideEvent(pacId, message, event) {
+            // Check if pacId is registered
+            if (!_registry.has(pacId)) {
+                return;
+            }
+
+            // Extract details
+            const { index, prevIndex } = event.detail;
+
+            // Send event to container
+            this._pac.sendMessage(pacId, message, index, prevIndex, { index, prevIndex });
+        }
+
+        /**
+         * Finds the queued init for a component.
+         * @param {string} pacId
+         * @returns {number} Index in _pendingInits, or -1 when not queued
+         */
+        findPendingIndex(pacId) {
+            for (let i = 0; i < this._pendingInits.length; i++) {
+                if (this._pendingInits[i].pacId === pacId) {
+                    return i;
+                }
+            }
+
+            return -1;
         }
 
         drainPendingInits() {
@@ -303,14 +292,8 @@
                  * @param {string} pacId
                  */
                 onComponentDestroyed(pacId) {
-                    const onComponentDestroyedHandlers = {
-                        findIndexCallback(p) {
-                            return p.pacId === pacId;
-                        }
-                    };
-
                     // Pull from the pending queue if destroyed before the script loaded.
-                    const pendingIndex = state._pendingInits.findIndex(onComponentDestroyedHandlers.findIndexCallback);
+                    const pendingIndex = state.findPendingIndex(pacId);
 
                     if (pendingIndex !== -1) {
                         state._pendingInits.splice(pendingIndex, 1);
@@ -368,26 +351,6 @@
          * @param {Array}    queue   - The _pendingInits array from createPacPlugin.
          */
         ensureApiLoaded(drainFn, queue) {
-            const ensureApiLoadedHandlers = {
-                onerror() {
-                    for (const pending of queue) {
-                        pending.pac.sendMessage(
-                            pending.pacId,
-                            pending.MSG_GALLERY_ERROR,
-                            0, 0,
-                            { message: 'lightGallery script failed to load from: ' + _scriptSrc }
-                        );
-                    }
-
-                    queue.length = 0;
-                },
-
-                onload() {
-                    _apiReady = true;
-                    drainFn();
-                }
-            };
-
             // Already available on the page (externally loaded or previously injected).
             if (window.lightGallery) {
                 _apiReady = true;
@@ -406,11 +369,37 @@
             tag.id = 'waka-lightgallery-script';
             tag.src = _scriptSrc;
 
-            tag.onload = ensureApiLoadedHandlers.onload;
+            tag.onload = pluginRuntime.onScriptLoad.bind(pluginRuntime, drainFn);
 
-            tag.onerror = ensureApiLoadedHandlers.onerror;
+            tag.onerror = pluginRuntime.onScriptError.bind(pluginRuntime, queue);
 
             (document.head ?? document.body).appendChild(tag);
+        },
+
+        /**
+         * Marks the API ready once the script has loaded and drains the queue.
+         * @param {Function} drainFn - The plugin's bound drainPendingInits
+         */
+        onScriptLoad(drainFn) {
+            _apiReady = true;
+            drainFn();
+        },
+
+        /**
+         * Reports a failed script load to every queued component and clears the queue.
+         * @param {Array} queue - The plugin's pending init queue
+         */
+        onScriptError(queue) {
+            for (const pending of queue) {
+                pending.pac.sendMessage(
+                    pending.pacId,
+                    pending.MSG_GALLERY_ERROR,
+                    0, 0,
+                    { message: 'lightGallery script failed to load from: ' + _scriptSrc }
+                );
+            }
+
+            queue.length = 0;
         }
     };
 

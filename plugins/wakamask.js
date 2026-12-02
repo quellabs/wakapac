@@ -139,11 +139,15 @@
          * @returns {number}
          */
         countFillableSlots(tokens) {
-            const countFillableSlotsHandlers = {
-                sumPointValues(n, t) { return n + (t.literal === undefined ? 1 : 0); }
-            };
+            let count = 0;
 
-            return tokens.reduce(countFillableSlotsHandlers.sumPointValues.bind(this), 0);
+            for (const token of tokens) {
+                if (token.literal === undefined) {
+                    count++;
+                }
+            }
+
+            return count;
         },
 
         /**
@@ -261,6 +265,72 @@
         },
 
         /**
+         * Registers one [data-pac-mask] input and reformats any pre-existing value.
+         * @param {HTMLInputElement} input
+         * @param {string} pacId
+         */
+        registerInput(input, pacId) {
+            if (input.type === 'number') {
+                console.warn('WakaMask: input[type="number"] does not support setSelectionRange() and cannot be masked. Use type="text" with inputmode="numeric" instead.', input);
+                return;
+            }
+
+            const pattern = input.getAttribute('data-pac-mask');
+
+            if (!pattern) {
+                return;
+            }
+
+            const tokens = pluginRuntime.parseMaskPattern(pattern);
+            _registry.set(input, { tokens, pattern, pacId });
+
+            if (!input.value) {
+                return;
+            }
+
+            const formatted = pluginRuntime.sanitizeAndFormat(tokens, input.value);
+
+            if (formatted !== input.value) {
+                input.value = formatted;
+                input.dispatchEvent(new Event('input', { bubbles: true }));
+            }
+        },
+
+        /**
+         * Message hook: routes MSG_KEYDOWN, MSG_CHAR and MSG_PASTE for masked
+         * inputs to their handlers and passes everything else on. Bound per
+         * wakaPAC instance by createPacPlugin().
+         * @param {Object} pac
+         * @param {Object} msgConstants
+         * @param {Object} event
+         * @param {Function} next
+         */
+        dispatchMaskMessage(pac, msgConstants, event, next) {
+            const entry = _registry.get(event.target);
+
+            if (!entry || (event.message !== pac.MSG_KEYDOWN &&
+                           event.message !== pac.MSG_CHAR &&
+                           event.message !== pac.MSG_PASTE)) {
+                next();
+                return;
+            }
+
+            const input = event.target;
+
+            switch (event.message) {
+                case pac.MSG_KEYDOWN:
+                    pluginRuntime.handleKeydownMessage(pac, event, next, input, entry);
+                    break;
+                case pac.MSG_CHAR:
+                    pluginRuntime.handleCharMessage(pac, event, next, input, entry, msgConstants);
+                    break;
+                case pac.MSG_PASTE:
+                    pluginRuntime.handlePasteMessage(pac, event, next, input, entry, msgConstants);
+                    break;
+            }
+        },
+
+        /**
          * Scans a container for [data-pac-mask] inputs and registers each one.
          * Reformats any pre-existing value (e.g. server-rendered) so it starts
          * mask-conformant.
@@ -268,36 +338,11 @@
          * @param {string} pacId
          */
         registerContainer(container, pacId) {
-            const registerContainerHandlers = {
-                visitItem(input) {
-                    if (input.type === 'number') {
-                        console.warn('WakaMask: input[type="number"] does not support setSelectionRange() and cannot be masked. Use type="text" with inputmode="numeric" instead.', input);
-                        return;
-                    }
-
-                    const pattern = input.getAttribute('data-pac-mask');
-
-                    if (!pattern) {
-                        return;
-                    }
-
-                    const tokens = pluginRuntime.parseMaskPattern(pattern);
-                    _registry.set(input, { tokens, pattern, pacId });
-
-                    if (input.value) {
-                        const formatted = pluginRuntime.sanitizeAndFormat(tokens, input.value);
-
-                        if (formatted !== input.value) {
-                            input.value = formatted;
-                            input.dispatchEvent(new Event('input', { bubbles: true }));
-                        }
-                    }
-                }
-            };
-
             const inputs = container.querySelectorAll('input[data-pac-mask]');
 
-            inputs.forEach(registerContainerHandlers.visitItem.bind(this));
+            for (const input of inputs) {
+                pluginRuntime.registerInput(input, pacId);
+            }
         },
 
         /**
@@ -610,33 +655,6 @@
         MSG_MASK_REJECT  : MSG_MASK_REJECT,
 
         createPacPlugin(pac, _options = {}) {
-            const pluginLifecycleHandlers = {
-                installMessageHookCallback(event, next) {
-                    const entry = _registry.get(event.target);
-
-                    if (!entry || (event.message !== pac.MSG_KEYDOWN &&
-                                                                        event.message !== pac.MSG_CHAR &&
-                                                                        event.message !== pac.MSG_PASTE)) {
-                        next();
-                        return;
-                    }
-
-                    const input = event.target;
-
-                    switch (event.message) {
-                        case pac.MSG_KEYDOWN:
-                            pluginRuntime.handleKeydownMessage(pac, event, next, input, entry);
-                            break;
-                        case pac.MSG_CHAR:
-                            pluginRuntime.handleCharMessage(pac, event, next, input, entry, msgConstants);
-                            break;
-                        case pac.MSG_PASTE:
-                            pluginRuntime.handlePasteMessage(pac, event, next, input, entry, msgConstants);
-                            break;
-                    }
-                }
-            };
-
             // Use the public message IDs for delivery as well as comparisons.
             const msgConstants = {
                 MSG_MASK_COMPLETE: this.MSG_MASK_COMPLETE,
@@ -648,7 +666,7 @@
             // regardless of which component the message would otherwise target.
             // Each message type's logic lives in its own handler function above;
             // this is just the dispatch.
-            pac.installMessageHook(pluginLifecycleHandlers.installMessageHookCallback.bind(this));
+            pac.installMessageHook(pluginRuntime.dispatchMaskMessage.bind(pluginRuntime, pac, msgConstants));
 
             return {
                 /**

@@ -100,24 +100,28 @@
          * @returns {function(): void}
          */
         _createTick(pacId) {
-            const createTickHandlers = {
-                renderFrame() {
-                    const e = _canvases.get(pacId);
+            return pluginRuntime._renderLoopFrame.bind(pluginRuntime, pacId);
+        },
 
-                    // Stopped for good (component destroyed) — do not reschedule.
-                    if (!e || e.loopHandle === undefined) {
-                        return;
-                    }
+        /**
+         * One frame of the continuous render loop: sends MSG_WEBGL_RENDER once
+         * the canvas is ready and schedules the next frame.
+         * @param {string} pacId
+         * @returns {void}
+         */
+        _renderLoopFrame(pacId) {
+            const e = _canvases.get(pacId);
 
-                    if (e.ready) {
-                        wakaPAC.sendMessage(pacId, MSG_WEBGL_RENDER, 0, 0);
-                    }
+            // Stopped for good (component destroyed) — do not reschedule.
+            if (!e || e.loopHandle === undefined) {
+                return;
+            }
 
-                    e.loopHandle = requestAnimationFrame(e.tick);
-                }
-            };
+            if (e.ready) {
+                wakaPAC.sendMessage(pacId, MSG_WEBGL_RENDER, 0, 0);
+            }
 
-            return createTickHandlers.renderFrame.bind(this);
+            e.loopHandle = requestAnimationFrame(e.tick);
         },
 
         /**
@@ -200,23 +204,6 @@
          * @returns {void}
          */
         _requestRender(pacId) {
-            const requestRenderHandlers = {
-                onAnimationFrame() {
-                    const e = _canvases.get(pacId);
-
-                    // Guard: component may have been destroyed before the frame fired
-                    if (!e) {
-                        return;
-                    }
-
-                    e.renderRequested = false;
-
-                    if (e.ready) {
-                        wakaPAC.sendMessage(pacId, MSG_WEBGL_RENDER, 0, 0);
-                    }
-                }
-            };
-
             const entry = _canvases.get(pacId);
 
             if (!entry) {
@@ -230,7 +217,27 @@
 
             entry.renderRequested = true;
 
-            requestAnimationFrame(requestRenderHandlers.onAnimationFrame.bind(this));
+            requestAnimationFrame(pluginRuntime._renderRequestedFrame.bind(pluginRuntime, pacId));
+        },
+
+        /**
+         * Delivers the single MSG_WEBGL_RENDER scheduled by _requestRender().
+         * @param {string} pacId
+         * @returns {void}
+         */
+        _renderRequestedFrame(pacId) {
+            const e = _canvases.get(pacId);
+
+            // Guard: component may have been destroyed before the frame fired
+            if (!e) {
+                return;
+            }
+
+            e.renderRequested = false;
+
+            if (e.ready) {
+                wakaPAC.sendMessage(pacId, MSG_WEBGL_RENDER, 0, 0);
+            }
         },
 
         /**
@@ -242,23 +249,6 @@
          * @returns {void}
          */
         _armReadySignal(pacId, container) {
-            const armReadySignalHandlers = {
-                onFirstSize(event) {
-                    if (event.message !== wakaPAC.MSG_SIZE) {
-                        return;
-                    }
-
-                    container.removeEventListener(PAC_EVENT, onFirstSize);
-                    entry.ready = true;
-
-                    wakaPAC.sendMessage(pacId, MSG_WEBGL_READY, 0, 0, {
-                        // Provide the GL context directly on the event so components
-                        // can set up shaders in the handler without a separate getDC() call.
-                        glContext: wakaPAC.getDC(pacId)
-                    });
-                }
-            };
-
             const entry = _canvases.get(pacId);
 
             // Defensive: onComponentCreated always inserts the entry before
@@ -267,10 +257,34 @@
                 return;
             }
 
-            const onFirstSize = armReadySignalHandlers.onFirstSize.bind(this);
+            const onFirstSize = pluginRuntime._onFirstSize.bind(pluginRuntime, pacId, container, entry);
 
             container.addEventListener(PAC_EVENT, onFirstSize);
             entry.onFirstSize = onFirstSize;
+        },
+
+        /**
+         * Fires MSG_WEBGL_READY on the canvas's first MSG_SIZE and stops listening.
+         * Bound per canvas by _armReadySignal().
+         * @param {string} pacId
+         * @param {HTMLCanvasElement} container
+         * @param {Object} entry - The canvas's _canvases entry
+         * @param {CustomEvent} event - PAC_EVENT carrying event.message
+         * @returns {void}
+         */
+        _onFirstSize(pacId, container, entry, event) {
+            if (event.message !== wakaPAC.MSG_SIZE) {
+                return;
+            }
+
+            container.removeEventListener(PAC_EVENT, entry.onFirstSize);
+            entry.ready = true;
+
+            wakaPAC.sendMessage(pacId, MSG_WEBGL_READY, 0, 0, {
+                // Provide the GL context directly on the event so components
+                // can set up shaders in the handler without a separate getDC() call.
+                glContext: wakaPAC.getDC(pacId)
+            });
         },
 
         /**
@@ -339,12 +353,6 @@
                  * @param {Object} config
                  */
                 onComponentCreated(abstraction, pacId, config) {
-                    const componentLifecycleHandlers = {
-                        boundRestored(e) { return pluginRuntime._handleContextRestored(pacId, e); },
-
-                        boundLost(e) { return pluginRuntime._handleContextLost(pacId, e); }
-                    };
-
                     const container = wakaPAC.getContainerByPacId(pacId);
 
                     if (!(container instanceof HTMLCanvasElement)) {
@@ -357,8 +365,8 @@
                         return;
                     }
 
-                    const boundLost = componentLifecycleHandlers.boundLost.bind(this);
-                    const boundRestored = componentLifecycleHandlers.boundRestored.bind(this);
+                    const boundLost = pluginRuntime._handleContextLost.bind(pluginRuntime, pacId);
+                    const boundRestored = pluginRuntime._handleContextRestored.bind(pluginRuntime, pacId);
 
                     container.addEventListener('webglcontextlost', boundLost);
                     container.addEventListener('webglcontextrestored', boundRestored);

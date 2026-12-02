@@ -446,11 +446,17 @@
          * @param {Object} scene
          */
         _sceneSortSprites(scene) {
-            const sceneSortSpritesHandlers = {
-                compareItems(a, b) { return a._z !== b._z ? a._z - b._z : a._zSeq - b._zSeq; }
-            };
+            scene._sprites.sort(pluginRuntime._compareSpriteDepth);
+        },
 
-            scene._sprites.sort(sceneSortSpritesHandlers.compareItems.bind(this));
+        /**
+         * Orders sprites by z ascending, then by insertion sequence.
+         * @param {Object} a
+         * @param {Object} b
+         * @returns {number}
+         */
+        _compareSpriteDepth(a, b) {
+            return a._z !== b._z ? a._z - b._z : a._zSeq - b._zSeq;
         }
     };
 
@@ -966,10 +972,6 @@
          * @param {string} pacId
          */
         requestFullscreen(pacId) {
-            const requestFullscreenHandlers = {
-                onRejected(err) { return console.warn('WakaDDraw.requestFullscreen:', err); }
-            };
-
             const surface = this.getSurface(pacId);
             const canvas = surface._ctx.canvas;
 
@@ -977,7 +979,7 @@
                 ?? canvas.webkitRequestFullscreen?.()
                 ?? Promise.reject(new Error('WakaDDraw.requestFullscreen: Fullscreen API not supported in this browser'));
 
-            request.catch(requestFullscreenHandlers.onRejected.bind(this));
+            request.catch(console.warn.bind(console, 'WakaDDraw.requestFullscreen:'));
         },
 
         /**
@@ -986,16 +988,12 @@
          * the transition completes.
          */
         exitFullscreen() {
-            const exitFullscreenHandlers = {
-                onRejected(err) { return console.warn('WakaDDraw.exitFullscreen:', err); }
-            };
-
             if (!document.fullscreenElement && !document.webkitFullscreenElement) {
                 return;
             }
 
             const exit = document.exitFullscreen?.() ?? document.webkitExitFullscreen?.();
-            exit?.catch(exitFullscreenHandlers.onRejected.bind(this));
+            exit?.catch(console.warn.bind(console, 'WakaDDraw.exitFullscreen:'));
         },
 
         /**
