@@ -346,22 +346,31 @@
 
     /**
      * Message types cancellable via msgProc returning false — mirrors Win32's
-     * "return 0 from WndProc to skip default processing." Combines every
-     * message GENERIC_EVENT_BINDING_MESSAGES dispatches with the messages
-     * handled by their own dedicated case in handlePacEvent (the click
-     * family, submit, change, gesture, char, and the mouseenter/mouseleave
-     * descendant-hover messages), plus MSG_INPUT: it is dispatched from
-     * beforeinput, so cancelling it blocks the edit before the DOM is
-     * mutated. The drag family is deliberately absent:
-     * per the msgProc drag-and-drop docs, those are documented as NOT
-     * cancellable — WakaPAC already prevents the browser's built-in drag
-     * handling internally, regardless of what msgProc returns.
+     * "return 0 from WndProc to skip default processing." Cancelling skips
+     * WakaPAC's own handling and calls preventDefault() on the originating
+     * DOM event (e.g. blocking an edit for MSG_INPUT, page scrolling for
+     * MSG_MOUSEWHEEL, or a browser shortcut for MSG_KEYDOWN).
+     *
+     * Listed explicitly on purpose: whether a message is cancellable is a
+     * msgProc contract, independent of whether it also has a declarative
+     * data-pac-bind type. Deriving this set from GENERIC_EVENT_BINDING_MESSAGES
+     * once silently dropped keyboard, wheel and button messages when their
+     * bindings were removed.
+     *
+     * The drag family is deliberately absent: per the msgProc drag-and-drop
+     * docs, those are documented as NOT cancellable — WakaPAC already prevents
+     * the browser's built-in drag handling internally, regardless of what
+     * msgProc returns.
      */
     const CANCELLABLE_MESSAGES = new Set([
-        MSG_LCLICK, MSG_MCLICK, MSG_RCLICK,
-        MSG_SUBMIT, MSG_CHANGE, MSG_GESTURE, MSG_CHAR, MSG_INPUT,
-        MSG_MOUSEENTER_DESCENDANT, MSG_MOUSELEAVE_DESCENDANT,
-        ...GENERIC_EVENT_BINDING_MESSAGES.keys()
+        MSG_LBUTTONDOWN, MSG_MBUTTONDOWN, MSG_RBUTTONDOWN,
+        MSG_LBUTTONUP, MSG_MBUTTONUP, MSG_RBUTTONUP,
+        MSG_LCLICK, MSG_MCLICK, MSG_RCLICK, MSG_LBUTTONDBLCLK, MSG_CONTEXTMENU,
+        MSG_MOUSEWHEEL, MSG_MOUSEENTER_DESCENDANT, MSG_MOUSELEAVE_DESCENDANT,
+        MSG_KEYDOWN, MSG_KEYUP, MSG_CHAR,
+        MSG_INPUT, MSG_SUBMIT, MSG_CHANGE,
+        MSG_COPY, MSG_PASTE,
+        MSG_GESTURE
     ]);
 
     /**
