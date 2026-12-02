@@ -167,14 +167,8 @@
                  * @param {string} pacId
                  */
                 onComponentDestroyed(pacId) {
-                    const onComponentDestroyedHandlers = {
-                        findIndexCallback(p) {
-                            return p.pacId === pacId;
-                        }
-                    };
-
                     // Pull from the pending queue if destroyed before script loaded.
-                    const pendingIndex = _pendingInits.findIndex(onComponentDestroyedHandlers.findIndexCallback);
+                    const pendingIndex = pluginRuntime.findPendingIndex(pacId);
 
                     if (pendingIndex !== -1) {
                         _pendingInits.splice(pendingIndex, 1);
@@ -199,6 +193,161 @@
         }
     }
 
+    /**
+     * Owns one TinyMCE instance from tinymce.init() onward and forwards its
+     * events to the component as messages.
+     */
+    class TinyMCESession {
+        constructor(pac, pacId, msgConstants, entry, abstraction, editorConfig) {
+            this._pac = pac;
+            this._pacId = pacId;
+            this._msgConstants = msgConstants;
+            this._entry = entry;
+            this._abstraction = abstraction;
+            this._editorConfig = editorConfig;
+            this._editor = null;
+
+            this.setup = this.setup.bind(this);
+            this.onInitFailed = this.onInitFailed.bind(this);
+            this.onInit = this.onInit.bind(this);
+            this.onInput = this.onInput.bind(this);
+            this.onChange = this.onChange.bind(this);
+            this.onPaste = this.onPaste.bind(this);
+            this.onFocus = this.onFocus.bind(this);
+            this.onBlur = this.onBlur.bind(this);
+        }
+
+        /**
+         * TinyMCE setup hook: runs the caller's own setup, then wires the events.
+         * @param {Object} editor - TinyMCE editor instance
+         */
+        setup(editor) {
+            this._editor = editor;
+
+            // Allow the caller's own setup hook to run first.
+            if (typeof this._editorConfig.setup === 'function') {
+                this._editorConfig.setup(editor);
+            }
+
+            // ── input: MSG_INPUT + MSG_CHANGE ─────────────────────────────
+            // Fires on every content mutation (typing, toolbar, setContent).
+            editor.on('input', this.onInput);
+
+            // TinyMCE's 'change' fires on blur when content has mutated.
+            // We use it as an additional MSG_CHANGE trigger to catch toolbar
+            // actions that don't fire 'input' (e.g. insert image via dialog).
+            editor.on('change', this.onChange);
+
+            // ── Paste interception: MSG_PASTE ─────────────────────────────
+            // We intercept the native 'paste' event so the full ClipboardEvent
+            // is available (text, html, rtf, files, uris).
+            // event.preventDefault() cancels the paste before TinyMCE processes it.
+            // MSG_INPUT_COMPLETE after paste is covered by the existing blur and
+            // change listeners, so no PastePostProcess equivalent is needed.
+            editor.on('paste', this.onPaste);
+
+            // ── focus ─────────────────────────────────────────────────────
+            editor.on('focus', this.onFocus);
+
+            // ── blur: MSG_INPUT_COMPLETE + MSG_KILLFOCUS ──────────────────
+            editor.on('blur', this.onBlur);
+
+            // ── init: MSG_EDITOR_READY ────────────────────────────────────
+            // The 'init' event inside setup() is the reliable TinyMCE 7 way
+            // to know the editor is fully constructed and the UI is in the DOM.
+            // init_instance_callback (top-level config) is not reliably called
+            // in TinyMCE 7 and is avoided here.
+            editor.on('init', this.onInit);
+        }
+
+        onInitFailed(error) {
+            // tinymce.init() rejects if TinyMCE itself throws during setup.
+            _registry.delete(this._pacId);
+
+            this._pac.sendMessage(this._pacId, this._msgConstants.MSG_EDITOR_ERROR, 0, 0, {
+                message: error?.message ?? 'TinyMCE failed to initialize'
+            });
+        }
+
+        onInit() {
+            // Component may have been destroyed while init was in flight.
+            if (!_registry.has(this._pacId)) {
+                this._editor.remove();
+                return;
+            }
+
+            this._entry.editor = this._editor;
+
+            const initialValue = this._editor.getContent();
+
+            if (this._abstraction) {
+                this._abstraction.value = initialValue;
+            }
+
+            this._pac.sendMessage(this._pacId, this._msgConstants.MSG_EDITOR_READY, 0, 0, {
+                value: initialValue
+            });
+        }
+
+        onInput() {
+            if (!_registry.has(this._pacId)) {
+                return;
+            }
+
+            const value = this._editor.getContent();
+            this._pac.sendMessage(this._pacId, this._pac.MSG_INPUT,  0, 0, { value });
+            this._pac.sendMessage(this._pacId, this._pac.MSG_CHANGE, 0, 0, { value });
+        }
+
+        onChange() {
+            if (!_registry.has(this._pacId)) {
+                return;
+            }
+
+            const value = this._editor.getContent();
+            this._pac.sendMessage(this._pacId, this._pac.MSG_CHANGE, 0, 0, { value });
+        }
+
+        onPaste(event) {
+            const pac = this._pac;
+
+            if (!_registry.has(this._pacId)) {
+                return;
+            }
+
+            const clipboardData = event.clipboardData ?? event.originalEvent?.clipboardData;
+            const detail = pluginRuntime.buildPasteDetail(clipboardData);
+            const domEvent = event.originalEvent ?? event;
+
+            const result = pac.sendMessage(
+                this._pacId, pac.MSG_PASTE,
+                (domEvent.ctrlKey  ? pac.MK_CONTROL : 0) |
+                (domEvent.shiftKey ? pac.MK_SHIFT   : 0) |
+                (domEvent.altKey   ? pac.MK_ALT     : 0),
+                detail['text/plain'].length,
+                detail
+            );
+
+            if (result === false) {
+                event.preventDefault();
+            }
+        }
+
+        onFocus() {
+            this._pac.sendMessage(this._pacId, this._pac.MSG_SETFOCUS, 0, 0);
+        }
+
+        onBlur() {
+            if (!_registry.has(this._pacId)) {
+                return;
+            }
+
+            const value = this._editor.getContent();
+            this._pac.sendMessage(this._pacId, this._pac.MSG_INPUT_COMPLETE, 0, 0, { value });
+            this._pac.sendMessage(this._pacId, this._pac.MSG_KILLFOCUS, 0, 0);
+        }
+    }
+
     const pluginRuntime = {
         /**
          * Injects the TinyMCE script and drains the pending queue once it loads.
@@ -208,43 +357,6 @@
          * is skipped and the queue is drained immediately.
          */
         ensureApiLoaded() {
-            const ensureApiLoadedHandlers = {
-                onerror() {
-                    for (const pending of _pendingInits) {
-                        pending.pac.sendMessage(
-                            pending.pacId,
-                            pending.msgConstants.MSG_EDITOR_ERROR,
-                            0, 0,
-                            { message: 'TinyMCE script failed to load' }
-                        );
-                    }
-
-                    _pendingInits.length = 0;
-                },
-
-                onload() {
-                    if (!window.tinymce) {
-                        const msg = 'TinyMCE script loaded but window.tinymce is not defined. ' +
-                                              'Use the official CDN URL or a self-hosted tinymce.min.js build.';
-
-                        for (const pending of _pendingInits) {
-                            pending.pac.sendMessage(
-                                pending.pacId,
-                                pending.msgConstants.MSG_EDITOR_ERROR,
-                                0, 0,
-                                { message: msg }
-                            );
-                        }
-
-                        _pendingInits.length = 0;
-                        return;
-                    }
-
-                    _apiReady = true;
-                    pluginRuntime.drainPendingInits();
-                }
-            };
-
             if (window.tinymce) {
                 _apiReady = true;
                 pluginRuntime.drainPendingInits();
@@ -260,11 +372,68 @@
             tag.id  = 'waka-tinymce-script';
             tag.src = _scriptSrc;
 
-            tag.onload = ensureApiLoadedHandlers.onload;
+            tag.onload = pluginRuntime.onScriptLoad;
 
-            tag.onerror = ensureApiLoadedHandlers.onerror;
+            tag.onerror = pluginRuntime.onScriptError;
 
             (document.head ?? document.body).appendChild(tag);
+        },
+
+        /**
+         * Marks the API ready once the script has loaded and drains the queue,
+         * or fails the queue when the script did not expose window.tinymce.
+         */
+        onScriptLoad() {
+            if (!window.tinymce) {
+                pluginRuntime.failPendingInits(
+                    'TinyMCE script loaded but window.tinymce is not defined. ' +
+                    'Use the official CDN URL or a self-hosted tinymce.min.js build.'
+                );
+
+                return;
+            }
+
+            _apiReady = true;
+            pluginRuntime.drainPendingInits();
+        },
+
+        /**
+         * Reports a failed script load to every queued component.
+         */
+        onScriptError() {
+            pluginRuntime.failPendingInits('TinyMCE script failed to load');
+        },
+
+        /**
+         * Sends MSG_EDITOR_ERROR to every queued component and clears the queue.
+         * @param {string} message
+         */
+        failPendingInits(message) {
+            for (const pending of _pendingInits) {
+                pending.pac.sendMessage(
+                    pending.pacId,
+                    pending.msgConstants.MSG_EDITOR_ERROR,
+                    0, 0,
+                    { message: message }
+                );
+            }
+
+            _pendingInits.length = 0;
+        },
+
+        /**
+         * Finds the queued init for a component.
+         * @param {string} pacId
+         * @returns {number} Index in _pendingInits, or -1 when not queued
+         */
+        findPendingIndex(pacId) {
+            for (let i = 0; i < _pendingInits.length; i++) {
+                if (_pendingInits[i].pacId === pacId) {
+                    return i;
+                }
+            }
+
+            return -1;
         },
 
         /**
@@ -285,19 +454,29 @@
         },
 
         /**
+         * Checks whether a text/uri-list line holds a URI (not blank, not a comment).
+         * @param {string} line
+         * @returns {boolean}
+         */
+        isUriLine(line) {
+            return line.length > 0 && !line.startsWith('#');
+        },
+
+        /**
+         * Reduces a pasted File to the metadata sent in MSG_PASTE.
+         * @param {File} file
+         * @returns {{name: string, size: number, type: string}}
+         */
+        describeFile(file) {
+            return {name: file.name, size: file.size, type: file.type};
+        },
+
+        /**
          * Builds the MSG_PASTE detail object from a native ClipboardData instance.
          * @param {DataTransfer|null} clipboardData
          * @returns {{ 'text/plain': string, 'text/html': string, 'text/rtf': string, 'text/uri-list': string, uris: string[], files: object[], types: string[] }}
          */
         buildPasteDetail(clipboardData) {
-            const buildPasteDetailHandlers = {
-                describeFile(f) {
-                    return {name: f.name, size: f.size, type: f.type};
-                },
-
-                matchesItem(line) { return line.length > 0 && !line.startsWith('#'); }
-            };
-
             if (!clipboardData) {
                 return {'text/plain': '', 'text/html': '', 'text/rtf': '', 'text/uri-list': '', uris: [], files: [], types: []};
             }
@@ -307,9 +486,9 @@
 
             const uris = uriRaw
                 .split(/\r?\n/)
-                .filter(buildPasteDetailHandlers.matchesItem);
+                .filter(pluginRuntime.isUriLine);
 
-            const files = Array.from(clipboardData.files ?? []).map(buildPasteDetailHandlers.describeFile);
+            const files = Array.from(clipboardData.files ?? []).map(pluginRuntime.describeFile);
 
             return {
                 'text/plain'   : clipboardData.getData('text/plain') ?? '',
@@ -355,17 +534,6 @@
          * @param {Object} editorConfig - Merged plugin-level and per-instance config
          */
         createEditor(abstraction, pacId, pac, msgConstants, editorConfig) {
-            const createEditorHandlers = {
-                onRejected(error) {
-                    // tinymce.init() rejects if TinyMCE itself throws during setup.
-                    _registry.delete(pacId);
-
-                    pac.sendMessage(pacId, msgConstants.MSG_EDITOR_ERROR, 0, 0, {
-                        message: error?.message ?? 'TinyMCE failed to initialize'
-                    });
-                }
-            };
-
             const container = pac.getContainerByPacId(pacId);
 
             // Guard: component may have been destroyed while waiting for the script.
@@ -397,125 +565,13 @@
             // The callbacks below are additive — if the caller also passes e.g. an
             // 'init' callback in their editorConfig, it will be overwritten. For most
             // use cases this is acceptable; deep-merge is out of scope here.
+            const session = new TinyMCESession(pac, pacId, msgConstants, entry, abstraction, editorConfig);
+
             window.tinymce.init({
                 ...editorConfig,
                 target: textarea,
-
-                setup(editor) {
-                    const setupHandlers = {
-                        onInit() {
-                            // Component may have been destroyed while init was in flight.
-                            if (!_registry.has(pacId)) {
-                                editor.remove();
-                                return;
-                            }
-
-                            entry.editor = editor;
-
-                            const initialValue = editor.getContent();
-
-                            if (abstraction) {
-                                abstraction.value = initialValue;
-                            }
-
-                            pac.sendMessage(pacId, msgConstants.MSG_EDITOR_READY, 0, 0, {
-                                value: initialValue
-                            });
-                        },
-
-                        onBlur() {
-                            if (!_registry.has(pacId)) {
-                                return;
-                            }
-
-                            const value = editor.getContent();
-                            pac.sendMessage(pacId, pac.MSG_INPUT_COMPLETE, 0, 0, { value });
-                            pac.sendMessage(pacId, pac.MSG_KILLFOCUS, 0, 0);
-                        },
-
-                        onFocus() {
-                            pac.sendMessage(pacId, pac.MSG_SETFOCUS, 0, 0);
-                        },
-
-                        onPaste(event) {
-                            if (!_registry.has(pacId)) {
-                                return;
-                            }
-
-                            const clipboardData = event.clipboardData ?? event.originalEvent?.clipboardData;
-                            const detail = pluginRuntime.buildPasteDetail(clipboardData);
-                            const domEvent = event.originalEvent ?? event;
-
-                            const result = pac.sendMessage(
-                                pacId, pac.MSG_PASTE,
-                                (domEvent.ctrlKey  ? pac.MK_CONTROL : 0) |
-                                                                                            (domEvent.shiftKey ? pac.MK_SHIFT   : 0) |
-                                                                                            (domEvent.altKey   ? pac.MK_ALT     : 0),
-                                detail['text/plain'].length,
-                                detail
-                            );
-
-                            if (result === false) {
-                                event.preventDefault();
-                            }
-                        },
-
-                        onChange() {
-                            if (!_registry.has(pacId)) {
-                                return;
-                            }
-
-                            const value = editor.getContent();
-                            pac.sendMessage(pacId, pac.MSG_CHANGE, 0, 0, { value });
-                        },
-
-                        onInput() {
-                            if (!_registry.has(pacId)) {
-                                return;
-                            }
-
-                            const value = editor.getContent();
-                            pac.sendMessage(pacId, pac.MSG_INPUT,  0, 0, { value });
-                            pac.sendMessage(pacId, pac.MSG_CHANGE, 0, 0, { value });
-                        }
-                    };
-
-                    // Allow the caller's own setup hook to run first.
-                    if (typeof editorConfig.setup === 'function') {
-                        editorConfig.setup(editor);
-                    }
-
-                    // ── input: MSG_INPUT + MSG_CHANGE ─────────────────────────────
-                    // Fires on every content mutation (typing, toolbar, setContent).
-                    editor.on('input', setupHandlers.onInput);
-
-                    // TinyMCE's 'change' fires on blur when content has mutated.
-                    // We use it as an additional MSG_CHANGE trigger to catch toolbar
-                    // actions that don't fire 'input' (e.g. insert image via dialog).
-                    editor.on('change', setupHandlers.onChange);
-
-                    // ── Paste interception: MSG_PASTE ─────────────────────────────
-                    // We intercept the native 'paste' event so the full ClipboardEvent
-                    // is available (text, html, rtf, files, uris).
-                    // event.preventDefault() cancels the paste before TinyMCE processes it.
-                    // MSG_INPUT_COMPLETE after paste is covered by the existing blur and
-                    // change listeners, so no PastePostProcess equivalent is needed.
-                    editor.on('paste', setupHandlers.onPaste);
-
-                    // ── focus ─────────────────────────────────────────────────────
-                    editor.on('focus', setupHandlers.onFocus);
-
-                    // ── blur: MSG_INPUT_COMPLETE + MSG_KILLFOCUS ──────────────────
-                    editor.on('blur', setupHandlers.onBlur);
-
-                    // ── init: MSG_EDITOR_READY ────────────────────────────────────
-                    // The 'init' event inside setup() is the reliable TinyMCE 7 way
-                    // to know the editor is fully constructed and the UI is in the DOM.
-                    // init_instance_callback (top-level config) is not reliably called
-                    // in TinyMCE 7 and is avoided here.
-                    editor.on('init', setupHandlers.onInit);
-                }
-            }).catch(createEditorHandlers.onRejected);
+                setup : session.setup
+            }).catch(session.onInitFailed);
         },
 
         /**

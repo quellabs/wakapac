@@ -858,6 +858,20 @@
             };
         }
 
+        /**
+         * Renders a chart with component options as defaults; per-call options win.
+         * Bound per chart name and component by onComponentCreated().
+         * @param {string} name - Chart function name
+         * @param {Object} componentOpts - Component-level chart options
+         * @param {CanvasRenderingContext2D} ctx
+         * @param {Array} data
+         * @param {Object} [opts] - Per-call overrides
+         * @returns {Array<Object>} Display list
+         */
+        renderWithComponentOptions(name, componentOpts, ctx, data, opts) {
+            return this._charts[name](ctx, data, Object.assign({}, componentOpts, opts));
+        }
+
         createDescriptor() {
             const state = this;
 
@@ -882,13 +896,7 @@
                     const wrapped = Object.create(null);
 
                     for (const name of Object.keys(state._charts)) {
-                        const componentLifecycleHandlers = {
-                            renderChart(ctx, data, opts) {
-                                return state._charts[name](ctx, data, Object.assign({}, componentOpts, opts));
-                            }
-                        };
-
-                        wrapped[name] = componentLifecycleHandlers.renderChart;
+                        wrapped[name] = state.renderWithComponentOptions.bind(state, name, componentOpts);
                     }
 
                     abstraction[key] = wrapped;

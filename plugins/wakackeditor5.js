@@ -184,14 +184,8 @@
                  * @param {string} pacId
                  */
                 onComponentDestroyed(pacId) {
-                    const onComponentDestroyedHandlers = {
-                        findIndexCallback(p) {
-                            return p.pacId === pacId;
-                        }
-                    };
-
                     // Pull from the pending queue if destroyed before script loaded.
-                    const pendingIndex = _pendingInits.findIndex(onComponentDestroyedHandlers.findIndexCallback);
+                    const pendingIndex = pluginRuntime.findPendingIndex(pacId);
 
                     if (pendingIndex !== -1) {
                         _pendingInits.splice(pendingIndex, 1);
@@ -212,16 +206,163 @@
                     // is still in flight — the in-flight promise checks _registry
                     // and will call destroy() + proxy.remove() itself.
                     if (entry.editor) {
-                        const onComponentDestroyedHandlers = {
-                            onRejected() {
-                                // Ignore errors from destroy() — the component is gone.
-                            }
-                        };
-
-                        entry.editor.destroy().catch(onComponentDestroyedHandlers.onRejected);
+                        entry.editor.destroy().catch(pluginRuntime.ignoreDestroyError);
                     }
                 }
             };
+        }
+    }
+
+    /**
+     * Owns one CKEditor 5 instance from ClassicEditor.create() onward and
+     * forwards its events to the component as messages.
+     */
+    class CKEditor5Session {
+        constructor(pac, pacId, msgConstants, entry) {
+            this._pac = pac;
+            this._pacId = pacId;
+            this._msgConstants = msgConstants;
+            this._entry = entry;
+            this._proxy = entry.proxy;
+            this._editor = null;
+
+            this.onCreated = this.onCreated.bind(this);
+            this.onCreateFailed = this.onCreateFailed.bind(this);
+            this.onChangeData = this.onChangeData.bind(this);
+            this.onPaste = this.onPaste.bind(this);
+            this.onContentInsertion = this.onContentInsertion.bind(this);
+            this.onFocus = this.onFocus.bind(this);
+            this.onBlur = this.onBlur.bind(this);
+        }
+
+        onCreateFailed(error) {
+            // Remove the entry so the destroy hook does not attempt to call
+            // editor.destroy() on a null editor.
+            _registry.delete(this._pacId);
+            this._proxy.remove();
+
+            this._pac.sendMessage(this._pacId, this._msgConstants.MSG_EDITOR_ERROR, 0, 0, {
+                message: error?.message ?? 'CKEditor 5 failed to initialize'
+            });
+        }
+
+        onCreated(editor) {
+            // Component may have been destroyed while the Promise was in flight.
+            if (!_registry.has(this._pacId)) {
+                editor.destroy();
+                this._proxy.remove();
+                return;
+            }
+
+            this._editor = editor;
+            this._entry.editor = editor;
+
+            // ── instanceReady equivalent ──────────────────────────────────
+            const initialValue = editor.getData();
+            this._proxy.value = initialValue;
+
+            this._pac.sendMessage(this._pacId, this._msgConstants.MSG_EDITOR_READY, 0, 0, {
+                value: initialValue
+            });
+
+            this.attachEvents(editor);
+        }
+
+        attachEvents(editor) {
+            // ── change:data ───────────────────────────────────────────────
+            // Fires after every model mutation: typing, toolbar actions, and
+            // programmatic setData(). Covers what CKEditor 4 split across
+            // 'change' and 'key'. We dispatch both MSG_INPUT (in-progress)
+            // and MSG_CHANGE (committed) from this single event because
+            // CKEditor 5 makes no such distinction — every mutation is
+            // immediately reflected in getData().
+            editor.model.document.on('change:data', this.onChangeData);
+
+            // ── Paste interception ────────────────────────────────────────
+            // We intercept on the view document's native 'paste' event so the
+            // full ClipboardEvent is still available, giving access to all MIME
+            // types, file metadata, and the complete clipboard payload.
+            // evt.stop() + preventDefault() cancels the paste before CKEditor
+            // processes it.
+            const viewDoc = editor.editing.view.document;
+
+            viewDoc.on('paste', this.onPaste, {priority: 'high'});
+
+            // ── Paste complete: MSG_INPUT_COMPLETE ────────────────────────
+            // contentInsertion fires after the paste pipeline has committed
+            // the content to the model. getData() is current at this point.
+            const clipboardPlugin = editor.plugins.get('ClipboardPipeline');
+
+            if (clipboardPlugin) {
+                clipboardPlugin.on('contentInsertion', this.onContentInsertion);
+            }
+
+            // ── focus / blur ──────────────────────────────────────────────
+            // In CKEditor 5, focus and blur live on the view document, not on
+            // the editor instance directly.
+            viewDoc.on('focus', this.onFocus);
+
+            viewDoc.on('blur', this.onBlur);
+        }
+
+        onChangeData() {
+            if (!_registry.has(this._pacId)) {
+                return;
+            }
+
+            const value = this._editor.getData();
+            this._proxy.value = value;
+
+            this._pac.sendMessage(this._pacId, this._pac.MSG_INPUT, 0, 0, {value});
+            this._pac.sendMessage(this._pacId, this._pac.MSG_CHANGE, 0, 0, {value});
+        }
+
+        onPaste(evt, data) {
+            const pac = this._pac;
+
+            if (!_registry.has(this._pacId)) {
+                return;
+            }
+
+            const clipboardData = data.domEvent.clipboardData;
+            const detail = pluginRuntime.buildPasteDetail(clipboardData);
+            const domEvent = data.domEvent;
+
+            const result = pac.sendMessage(
+                this._pacId, pac.MSG_PASTE,
+                (domEvent.ctrlKey  ? pac.MK_CONTROL : 0) |
+                (domEvent.shiftKey ? pac.MK_SHIFT   : 0) |
+                (domEvent.altKey   ? pac.MK_ALT     : 0),
+                detail['text/plain'].length,
+                detail
+            );
+
+            if (result === false) {
+                evt.stop();
+                data.preventDefault();
+            }
+        }
+
+        onContentInsertion() {
+            if (!_registry.has(this._pacId)) {
+                return;
+            }
+
+            const value = this._editor.getData();
+
+            this._pac.sendMessage(this._pacId, this._pac.MSG_INPUT_COMPLETE, 0, 0, {value});
+        }
+
+        onFocus() {
+            this._pac.sendMessage(this._pacId, this._pac.MSG_SETFOCUS, 0, 0);
+        }
+
+        onBlur() {
+            const value = this._editor.getData();
+            this._proxy.value = value;
+
+            this._pac.sendMessage(this._pacId, this._pac.MSG_INPUT_COMPLETE, 0, 0, {value});
+            this._pac.sendMessage(this._pacId, this._pac.MSG_KILLFOCUS, 0, 0);
         }
     }
 
@@ -237,48 +378,6 @@
          * is skipped and the queue is drained immediately.
          */
         ensureApiLoaded() {
-            const ensureApiLoadedHandlers = {
-                onerror() {
-                    for (const pending of _pendingInits) {
-                        pending.pac.sendMessage(
-                            pending.pacId,
-                            pending.msgConstants.MSG_EDITOR_ERROR,
-                            0, 0,
-                            {
-                                message: 'CKEditor 5 script failed to load'
-                            }
-                        );
-                    }
-
-                    _pendingInits.length = 0;
-                },
-
-                onload() {
-                    if (!window.CKEDITOR) {
-                        // Script loaded but the expected global is missing — likely a
-                        // module-only or custom build that doesn't expose window.CKEDITOR.
-                        const msg = 'CKEditor 5 script loaded but window.CKEDITOR is not defined. ' +
-                                              'Use the official UMD CDN bundle (ckeditor5.umd.js) or a ' +
-                                              'self-hosted UMD build.';
-
-                        for (const pending of _pendingInits) {
-                            pending.pac.sendMessage(
-                                pending.pacId,
-                                pending.msgConstants.MSG_EDITOR_ERROR,
-                                0, 0,
-                                {message: msg}
-                            );
-                        }
-
-                        _pendingInits.length = 0;
-                        return;
-                    }
-
-                    _apiReady = true;
-                    pluginRuntime.drainPendingInits();
-                }
-            };
-
             if (window.CKEDITOR) {
                 _apiReady = true;
                 pluginRuntime.drainPendingInits();
@@ -306,11 +405,77 @@
             tag.id = 'waka-ckeditor5-script';
             tag.src = _scriptSrc;
 
-            tag.onload = ensureApiLoadedHandlers.onload;
+            tag.onload = pluginRuntime.onScriptLoad;
 
-            tag.onerror = ensureApiLoadedHandlers.onerror;
+            tag.onerror = pluginRuntime.onScriptError;
 
             (document.head ?? document.body).appendChild(tag);
+        },
+
+        /**
+         * Marks the API ready once the script has loaded and drains the queue,
+         * or fails the queue when the script did not expose window.CKEDITOR.
+         */
+        onScriptLoad() {
+            if (!window.CKEDITOR) {
+                // Script loaded but the expected global is missing — likely a
+                // module-only or custom build that doesn't expose window.CKEDITOR.
+                pluginRuntime.failPendingInits(
+                    'CKEditor 5 script loaded but window.CKEDITOR is not defined. ' +
+                    'Use the official UMD CDN bundle (ckeditor5.umd.js) or a ' +
+                    'self-hosted UMD build.'
+                );
+
+                return;
+            }
+
+            _apiReady = true;
+            pluginRuntime.drainPendingInits();
+        },
+
+        /**
+         * Reports a failed script load to every queued component.
+         */
+        onScriptError() {
+            pluginRuntime.failPendingInits('CKEditor 5 script failed to load');
+        },
+
+        /**
+         * Sends MSG_EDITOR_ERROR to every queued component and clears the queue.
+         * @param {string} message
+         */
+        failPendingInits(message) {
+            for (const pending of _pendingInits) {
+                pending.pac.sendMessage(
+                    pending.pacId,
+                    pending.msgConstants.MSG_EDITOR_ERROR,
+                    0, 0,
+                    {message: message}
+                );
+            }
+
+            _pendingInits.length = 0;
+        },
+
+        /**
+         * Finds the queued init for a component.
+         * @param {string} pacId
+         * @returns {number} Index in _pendingInits, or -1 when not queued
+         */
+        findPendingIndex(pacId) {
+            for (let i = 0; i < _pendingInits.length; i++) {
+                if (_pendingInits[i].pacId === pacId) {
+                    return i;
+                }
+            }
+
+            return -1;
+        },
+
+        /**
+         * Swallows errors from editor.destroy() — the component is already gone.
+         */
+        ignoreDestroyError() {
         },
 
         /**
@@ -331,21 +496,29 @@
         },
 
         /**
+         * Checks whether a text/uri-list line holds a URI (not blank, not a comment).
+         * @param {string} line
+         * @returns {boolean}
+         */
+        isUriLine(line) {
+            return line.length > 0 && !line.startsWith('#');
+        },
+
+        /**
+         * Reduces a pasted File to the metadata sent in MSG_PASTE.
+         * @param {File} file
+         * @returns {{name: string, size: number, type: string}}
+         */
+        describeFile(file) {
+            return {name: file.name, size: file.size, type: file.type};
+        },
+
+        /**
          * Builds the MSG_PASTE detail object from a native ClipboardData instance.
          * @param {DataTransfer|null} clipboardData
          * @returns {{'text/plain': string, 'text/html': string, 'text/rtf': string, 'text/uri-list': string, uris: string[], files: object[], types: string[]}}
          */
         buildPasteDetail(clipboardData) {
-            const buildPasteDetailHandlers = {
-                describeFile(f) {
-                    return {name: f.name, size: f.size, type: f.type};
-                },
-
-                matchesItem(line) {
-                    return line.length > 0 && !line.startsWith('#');
-                }
-            };
-
             if (!clipboardData) {
                 return {'text/plain': '', 'text/html': '', 'text/rtf': '', 'text/uri-list': '', uris: [], files: [], types: []};
             }
@@ -355,9 +528,9 @@
 
             const uris = uriRaw
                 .split(/\r?\n/)
-                .filter(buildPasteDetailHandlers.matchesItem);
+                .filter(pluginRuntime.isUriLine);
 
-            const files = Array.from(clipboardData.files ?? []).map(buildPasteDetailHandlers.describeFile);
+            const files = Array.from(clipboardData.files ?? []).map(pluginRuntime.describeFile);
 
             return {
                 'text/plain'   : clipboardData.getData('text/plain') ?? '',
@@ -411,135 +584,6 @@
          * @param {Object} editorConfig - Merged plugin-level and per-instance config
          */
         createEditor(abstraction, pacId, pac, msgConstants, editorConfig) {
-            const createEditorHandlers = {
-                onRejected(error) {
-                    // Remove the entry so the destroy hook does not attempt to call
-                    // editor.destroy() on a null editor.
-                    _registry.delete(pacId);
-                    proxy.remove();
-
-                    pac.sendMessage(pacId, msgConstants.MSG_EDITOR_ERROR, 0, 0, {
-                        message: error?.message ?? 'CKEditor 5 failed to initialize'
-                    });
-                },
-
-                onResolved(editor) {
-                    const onResolvedHandlers = {
-                        onBlur() {
-                            const value = editor.getData();
-                            proxy.value = value;
-
-                            pac.sendMessage(pacId, pac.MSG_INPUT_COMPLETE, 0, 0, {value});
-                            pac.sendMessage(pacId, pac.MSG_KILLFOCUS, 0, 0);
-                        },
-
-                        onFocus() {
-                            pac.sendMessage(pacId, pac.MSG_SETFOCUS, 0, 0);
-                        },
-
-                        onPaste(evt, data) {
-                            if (!_registry.has(pacId)) {
-                                return;
-                            }
-
-                            const clipboardData = data.domEvent.clipboardData;
-                            const detail = pluginRuntime.buildPasteDetail(clipboardData);
-                            const domEvent = data.domEvent;
-
-                            const result = pac.sendMessage(
-                                pacId, pac.MSG_PASTE,
-                                (domEvent.ctrlKey  ? pac.MK_CONTROL : 0) |
-                                                                                                                                                                  (domEvent.shiftKey ? pac.MK_SHIFT   : 0) |
-                                                                                                                                                                  (domEvent.altKey   ? pac.MK_ALT     : 0),
-                                detail['text/plain'].length,
-                                detail
-                            );
-
-                            if (result === false) {
-                                evt.stop();
-                                data.preventDefault();
-                            }
-                        },
-
-                        onChangeData() {
-                            if (!_registry.has(pacId)) {
-                                return;
-                            }
-
-                            const value = editor.getData();
-                            proxy.value = value;
-
-                            pac.sendMessage(pacId, pac.MSG_INPUT, 0, 0, {value});
-                            pac.sendMessage(pacId, pac.MSG_CHANGE, 0, 0, {value});
-                        }
-                    };
-
-                    // Component may have been destroyed while the Promise was in flight.
-                    if (!_registry.has(pacId)) {
-                        editor.destroy();
-                        proxy.remove();
-                        return;
-                    }
-
-                    entry.editor = editor;
-
-                    // ── instanceReady equivalent ──────────────────────────────────
-                    const initialValue = editor.getData();
-                    proxy.value = initialValue;
-
-                    pac.sendMessage(pacId, msgConstants.MSG_EDITOR_READY, 0, 0, {
-                        value: initialValue
-                    });
-
-                    // ── change:data ───────────────────────────────────────────────
-                    // Fires after every model mutation: typing, toolbar actions, and
-                    // programmatic setData(). Covers what CKEditor 4 split across
-                    // 'change' and 'key'. We dispatch both MSG_INPUT (in-progress)
-                    // and MSG_CHANGE (committed) from this single event because
-                    // CKEditor 5 makes no such distinction — every mutation is
-                    // immediately reflected in getData().
-                    editor.model.document.on('change:data', onResolvedHandlers.onChangeData);
-
-                    // ── Paste interception ────────────────────────────────────────
-                    // We intercept on the view document's native 'paste' event so the
-                    // full ClipboardEvent is still available, giving access to all MIME
-                    // types, file metadata, and the complete clipboard payload.
-                    // evt.stop() + preventDefault() cancels the paste before CKEditor
-                    // processes it.
-                    const viewDoc = editor.editing.view.document;
-
-                    viewDoc.on('paste', onResolvedHandlers.onPaste, {priority: 'high'});
-
-                    // ── Paste complete: MSG_INPUT_COMPLETE ────────────────────────
-                    // contentInsertion fires after the paste pipeline has committed
-                    // the content to the model. getData() is current at this point.
-                    const clipboardPlugin = editor.plugins.get('ClipboardPipeline');
-
-                    if (clipboardPlugin) {
-                        const onResolvedHandlers = {
-                            onContentInsertion() {
-                                if (!_registry.has(pacId)) {
-                                    return;
-                                }
-
-                                const value = editor.getData();
-
-                                pac.sendMessage(pacId, pac.MSG_INPUT_COMPLETE, 0, 0, {value});
-                            }
-                        };
-
-                        clipboardPlugin.on('contentInsertion', onResolvedHandlers.onContentInsertion);
-                    }
-
-                    // ── focus / blur ──────────────────────────────────────────────
-                    // In CKEditor 5, focus and blur live on the view document, not on
-                    // the editor instance directly.
-                    viewDoc.on('focus', onResolvedHandlers.onFocus);
-
-                    viewDoc.on('blur', onResolvedHandlers.onBlur);
-                }
-            };
-
             const container = pac.getContainerByPacId(pacId);
 
             // Guard: component may have been destroyed while waiting for the script.
@@ -584,10 +628,12 @@
             // function reads the same as before.
             const {ClassicEditor} = window.CKEDITOR;
 
+            const session = new CKEditor5Session(pac, pacId, msgConstants, entry);
+
             ClassicEditor
                 .create(textarea, editorConfig)
-                .then(createEditorHandlers.onResolved)
-                .catch(createEditorHandlers.onRejected);
+                .then(session.onCreated)
+                .catch(session.onCreateFailed);
         },
 
         /**

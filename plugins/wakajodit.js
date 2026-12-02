@@ -171,14 +171,8 @@
                  * @param {string} pacId
                  */
                 onComponentDestroyed(pacId) {
-                    const onComponentDestroyedHandlers = {
-                        findIndexCallback(p) {
-                            return p.pacId === pacId;
-                        }
-                    };
-
                     // Pull from the pending queue if destroyed before script loaded.
-                    const pendingIndex = _pendingInits.findIndex(onComponentDestroyedHandlers.findIndexCallback);
+                    const pendingIndex = pluginRuntime.findPendingIndex(pacId);
 
                     if (pendingIndex !== -1) {
                         _pendingInits.splice(pendingIndex, 1);
@@ -204,6 +198,129 @@
         }
     }
 
+    /** Forwards the events of one Jodit instance to its component as messages. */
+    class JoditEvents {
+        constructor(pac, pacId, editor, msgConstants) {
+            this._pac = pac;
+            this._pacId = pacId;
+            this._editor = editor;
+            this._msgConstants = msgConstants;
+
+            this.onReady = this.onReady.bind(this);
+            this.onChange = this.onChange.bind(this);
+            this.onBeforePaste = this.onBeforePaste.bind(this);
+            this.onAfterPaste = this.onAfterPaste.bind(this);
+            this.onFocus = this.onFocus.bind(this);
+            this.onBlur = this.onBlur.bind(this);
+        }
+
+        attach() {
+            const events = this._editor.events;
+
+            // ── ready ─────────────────────────────────────────────────────────────
+            // Jodit fires 'ready' once the editor UI has fully initialized.
+            // This is the correct moment to emit MSG_EDITOR_READY because the
+            // editor may still be bootstrapping its toolbar at construction time.
+            events.on('ready', this.onReady);
+
+            // ── change ────────────────────────────────────────────────────────────
+            // Fires after every content mutation: typing, toolbar actions, and
+            // programmatic value assignments. The new HTML is passed as the first
+            // argument. Jodit keeps the textarea in sync automatically, so we only
+            // need to dispatch WakaPAC messages here.
+            events.on('change', this.onChange);
+
+            // ── beforePaste ───────────────────────────────────────────────────────
+            // Jodit fires 'beforePaste' with the native ClipboardEvent before it
+            // processes the clipboard content. Returning false cancels the paste.
+            events.on('beforePaste', this.onBeforePaste);
+
+            // ── afterPaste ────────────────────────────────────────────────────────
+            // Fires after Jodit has committed the pasted content to the model.
+            // editor.value is current at this point.
+            events.on('afterPaste', this.onAfterPaste);
+
+            // ── focus / blur ──────────────────────────────────────────────────────
+            events.on('focus', this.onFocus);
+
+            events.on('blur', this.onBlur);
+        }
+
+        onReady() {
+            if (!_registry.has(this._pacId)) {
+                return;
+            }
+
+            const initialValue = this._editor.value;
+
+            this._pac.sendMessage(this._pacId, this._msgConstants.MSG_EDITOR_READY, 0, 0, {
+                value: initialValue
+            });
+        }
+
+        onChange(newValue) {
+            if (!_registry.has(this._pacId)) {
+                return;
+            }
+
+            this._pac.sendMessage(this._pacId, this._pac.MSG_INPUT, 0, 0, {value: newValue});
+            this._pac.sendMessage(this._pacId, this._pac.MSG_CHANGE, 0, 0, {value: newValue});
+        }
+
+        onBeforePaste(event) {
+            const pac = this._pac;
+
+            if (!_registry.has(this._pacId)) {
+                return;
+            }
+
+            const clipboardData = event.clipboardData ?? null;
+            const detail = pluginRuntime.buildPasteDetail(clipboardData);
+
+            const result = pac.sendMessage(
+                this._pacId, pac.MSG_PASTE,
+                (event.ctrlKey ? pac.MK_CONTROL : 0) |
+                (event.shiftKey ? pac.MK_SHIFT : 0) |
+                (event.altKey ? pac.MK_ALT : 0),
+                detail['text/plain'].length,
+                detail
+            );
+
+            if (result === false) {
+                return false;
+            }
+        }
+
+        onAfterPaste() {
+            if (!_registry.has(this._pacId)) {
+                return;
+            }
+
+            this._pac.sendMessage(this._pacId, this._pac.MSG_INPUT_COMPLETE, 0, 0, {
+                value: this._editor.value
+            });
+        }
+
+        onFocus() {
+            if (!_registry.has(this._pacId)) {
+                return;
+            }
+
+            this._pac.sendMessage(this._pacId, this._pac.MSG_SETFOCUS, 0, 0);
+        }
+
+        onBlur() {
+            if (!_registry.has(this._pacId)) {
+                return;
+            }
+
+            const value = this._editor.value;
+
+            this._pac.sendMessage(this._pacId, this._pac.MSG_INPUT_COMPLETE, 0, 0, {value});
+            this._pac.sendMessage(this._pacId, this._pac.MSG_KILLFOCUS, 0, 0);
+        }
+    }
+
     const pluginRuntime = {
         /**
          * Injects the Jodit script (and its companion CSS) and drains the pending
@@ -213,47 +330,6 @@
          * is skipped and the queue is drained immediately.
          */
         ensureApiLoaded() {
-            const ensureApiLoadedHandlers = {
-                onerror() {
-                    for (const pending of _pendingInits) {
-                        pending.pac.sendMessage(
-                            pending.pacId,
-                            pending.msgConstants.MSG_EDITOR_ERROR,
-                            0, 0,
-                            {
-                                message: 'Jodit script failed to load'
-                            }
-                        );
-                    }
-
-                    _pendingInits.length = 0;
-                },
-
-                onload() {
-                    if (!window.Jodit) {
-                        const msg = 'Jodit script loaded but window.Jodit is not defined. ' +
-                                              'Ensure the script is a UMD/IIFE build that exposes window.Jodit.';
-
-                        for (const pending of _pendingInits) {
-                            pending.pac.sendMessage(
-                                pending.pacId,
-                                pending.msgConstants.MSG_EDITOR_ERROR,
-                                0, 0,
-                                {
-                                    message: msg
-                                }
-                            );
-                        }
-
-                        _pendingInits.length = 0;
-                        return;
-                    }
-
-                    _apiReady = true;
-                    pluginRuntime.drainPendingInits();
-                }
-            };
-
             if (window.Jodit) {
                 _apiReady = true;
                 pluginRuntime.drainPendingInits();
@@ -279,11 +355,70 @@
             tag.id = 'waka-jodit-script';
             tag.src = _scriptSrc;
 
-            tag.onload = ensureApiLoadedHandlers.onload;
+            tag.onload = pluginRuntime.onScriptLoad;
 
-            tag.onerror = ensureApiLoadedHandlers.onerror;
+            tag.onerror = pluginRuntime.onScriptError;
 
             (document.head ?? document.body).appendChild(tag);
+        },
+
+        /**
+         * Marks the API ready once the script has loaded and drains the queue,
+         * or fails the queue when the script did not expose window.Jodit.
+         */
+        onScriptLoad() {
+            if (!window.Jodit) {
+                pluginRuntime.failPendingInits(
+                    'Jodit script loaded but window.Jodit is not defined. ' +
+                    'Ensure the script is a UMD/IIFE build that exposes window.Jodit.'
+                );
+
+                return;
+            }
+
+            _apiReady = true;
+            pluginRuntime.drainPendingInits();
+        },
+
+        /**
+         * Reports a failed script load to every queued component.
+         */
+        onScriptError() {
+            pluginRuntime.failPendingInits('Jodit script failed to load');
+        },
+
+        /**
+         * Sends MSG_EDITOR_ERROR to every queued component and clears the queue.
+         * @param {string} message
+         */
+        failPendingInits(message) {
+            for (const pending of _pendingInits) {
+                pending.pac.sendMessage(
+                    pending.pacId,
+                    pending.msgConstants.MSG_EDITOR_ERROR,
+                    0, 0,
+                    {
+                        message: message
+                    }
+                );
+            }
+
+            _pendingInits.length = 0;
+        },
+
+        /**
+         * Finds the queued init for a component.
+         * @param {string} pacId
+         * @returns {number} Index in _pendingInits, or -1 when not queued
+         */
+        findPendingIndex(pacId) {
+            for (let i = 0; i < _pendingInits.length; i++) {
+                if (_pendingInits[i].pacId === pacId) {
+                    return i;
+                }
+            }
+
+            return -1;
         },
 
         /**
@@ -304,21 +439,29 @@
         },
 
         /**
+         * Checks whether a text/uri-list line holds a URI (not blank, not a comment).
+         * @param {string} line
+         * @returns {boolean}
+         */
+        isUriLine(line) {
+            return line.length > 0 && !line.startsWith('#');
+        },
+
+        /**
+         * Reduces a pasted File to the metadata sent in MSG_PASTE.
+         * @param {File} file
+         * @returns {{name: string, size: number, type: string}}
+         */
+        describeFile(file) {
+            return {name: file.name, size: file.size, type: file.type};
+        },
+
+        /**
          * Builds the MSG_PASTE detail object from a native ClipboardData instance.
          * @param {DataTransfer|null} clipboardData
          * @returns {{'text/plain': string, 'text/html': string, 'text/rtf': string, 'text/uri-list': string, uris: string[], files: object[], types: string[]}}
          */
         buildPasteDetail(clipboardData) {
-            const buildPasteDetailHandlers = {
-                describeFile(f) {
-                    return {name: f.name, size: f.size, type: f.type};
-                },
-
-                matchesItem(line) {
-                    return line.length > 0 && !line.startsWith('#');
-                }
-            };
-
             if (!clipboardData) {
                 return {
                     'text/plain'   : '',
@@ -336,9 +479,9 @@
 
             const uris = uriRaw
                 .split(/\r?\n/)
-                .filter(buildPasteDetailHandlers.matchesItem);
+                .filter(pluginRuntime.isUriLine);
 
-            const files = Array.from(clipboardData.files ?? []).map(buildPasteDetailHandlers.describeFile);
+            const files = Array.from(clipboardData.files ?? []).map(pluginRuntime.describeFile);
 
             return {
                 'text/plain'   : clipboardData.getData('text/plain') ?? '',
@@ -384,80 +527,6 @@
          * @param {Object} editorConfig - Merged plugin-level and per-instance config
          */
         createEditor(abstraction, pacId, pac, msgConstants, editorConfig) {
-            const createEditorHandlers = {
-                onBlur() {
-                    if (!_registry.has(pacId)) {
-                        return;
-                    }
-
-                    const value = editor.value;
-
-                    pac.sendMessage(pacId, pac.MSG_INPUT_COMPLETE, 0, 0, {value});
-                    pac.sendMessage(pacId, pac.MSG_KILLFOCUS, 0, 0);
-                },
-
-                onFocus() {
-                    if (!_registry.has(pacId)) {
-                        return;
-                    }
-
-                    pac.sendMessage(pacId, pac.MSG_SETFOCUS, 0, 0);
-                },
-
-                onAfterPaste() {
-                    if (!_registry.has(pacId)) {
-                        return;
-                    }
-
-                    pac.sendMessage(pacId, pac.MSG_INPUT_COMPLETE, 0, 0, {
-                        value: editor.value
-                    });
-                },
-
-                onBeforePaste(event) {
-                    if (!_registry.has(pacId)) {
-                        return;
-                    }
-
-                    const clipboardData = event.clipboardData ?? null;
-                    const detail = pluginRuntime.buildPasteDetail(clipboardData);
-
-                    const result = pac.sendMessage(
-                        pacId, pac.MSG_PASTE,
-                        (event.ctrlKey ? pac.MK_CONTROL : 0) |
-                                                                                                                                (event.shiftKey ? pac.MK_SHIFT : 0) |
-                                                                                                                                (event.altKey ? pac.MK_ALT : 0),
-                        detail['text/plain'].length,
-                        detail
-                    );
-
-                    if (result === false) {
-                        return false;
-                    }
-                },
-
-                onChange(newValue) {
-                    if (!_registry.has(pacId)) {
-                        return;
-                    }
-
-                    pac.sendMessage(pacId, pac.MSG_INPUT, 0, 0, {value: newValue});
-                    pac.sendMessage(pacId, pac.MSG_CHANGE, 0, 0, {value: newValue});
-                },
-
-                onReady() {
-                    if (!_registry.has(pacId)) {
-                        return;
-                    }
-
-                    const initialValue = editor.value;
-
-                    pac.sendMessage(pacId, msgConstants.MSG_EDITOR_READY, 0, 0, {
-                        value: initialValue
-                    });
-                }
-            };
-
             const container = pac.getContainerByPacId(pacId);
 
             // Guard: component may have been destroyed while waiting for the script.
@@ -484,33 +553,7 @@
 
             _registry.set(pacId, {pac, editor, abstraction, msgConstants});
 
-            // ── ready ─────────────────────────────────────────────────────────────
-            // Jodit fires 'ready' once the editor UI has fully initialized.
-            // This is the correct moment to emit MSG_EDITOR_READY because the
-            // editor may still be bootstrapping its toolbar at construction time.
-            editor.events.on('ready', createEditorHandlers.onReady);
-
-            // ── change ────────────────────────────────────────────────────────────
-            // Fires after every content mutation: typing, toolbar actions, and
-            // programmatic value assignments. The new HTML is passed as the first
-            // argument. Jodit keeps the textarea in sync automatically, so we only
-            // need to dispatch WakaPAC messages here.
-            editor.events.on('change', createEditorHandlers.onChange);
-
-            // ── beforePaste ───────────────────────────────────────────────────────
-            // Jodit fires 'beforePaste' with the native ClipboardEvent before it
-            // processes the clipboard content. Returning false cancels the paste.
-            editor.events.on('beforePaste', createEditorHandlers.onBeforePaste);
-
-            // ── afterPaste ────────────────────────────────────────────────────────
-            // Fires after Jodit has committed the pasted content to the model.
-            // editor.value is current at this point.
-            editor.events.on('afterPaste', createEditorHandlers.onAfterPaste);
-
-            // ── focus / blur ──────────────────────────────────────────────────────
-            editor.events.on('focus', createEditorHandlers.onFocus);
-
-            editor.events.on('blur', createEditorHandlers.onBlur);
+            new JoditEvents(pac, pacId, editor, msgConstants).attach();
         },
 
         /**
