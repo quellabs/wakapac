@@ -345,21 +345,19 @@
     ]);
 
     /**
-     * Message types cancellable via msgProc returning false — mirrors Win32's
-     * "return 0 from WndProc to skip default processing." Combines every
-     * message GENERIC_EVENT_BINDING_MESSAGES dispatches with the messages
-     * handled by their own dedicated case in handlePacEvent (the click
-     * family, submit, change, gesture, char, and the mouseenter/mouseleave
-     * descendant-hover messages). The drag family is deliberately absent:
-     * per the msgProc drag-and-drop docs, those are documented as NOT
-     * cancellable — WakaPAC already prevents the browser's built-in drag
-     * handling internally, regardless of what msgProc returns.
+     * Messages msgProc can cancel by returning false: skips WakaPAC's own
+     * handling and calls preventDefault() on the DOM event. Kept explicit,
+     * independent of the binding tables. Drag messages are not cancellable.
      */
     const CANCELLABLE_MESSAGES = new Set([
-        MSG_LCLICK, MSG_MCLICK, MSG_RCLICK,
-        MSG_SUBMIT, MSG_CHANGE, MSG_GESTURE, MSG_CHAR,
-        MSG_MOUSEENTER_DESCENDANT, MSG_MOUSELEAVE_DESCENDANT,
-        ...GENERIC_EVENT_BINDING_MESSAGES.keys()
+        MSG_LBUTTONDOWN, MSG_MBUTTONDOWN, MSG_RBUTTONDOWN,
+        MSG_LBUTTONUP, MSG_MBUTTONUP, MSG_RBUTTONUP,
+        MSG_LCLICK, MSG_MCLICK, MSG_RCLICK, MSG_LBUTTONDBLCLK, MSG_CONTEXTMENU,
+        MSG_MOUSEWHEEL, MSG_MOUSEENTER_DESCENDANT, MSG_MOUSELEAVE_DESCENDANT,
+        MSG_KEYDOWN, MSG_KEYUP, MSG_CHAR,
+        MSG_INPUT, MSG_SUBMIT, MSG_CHANGE,
+        MSG_COPY, MSG_PASTE,
+        MSG_GESTURE
     ]);
 
     /**
@@ -512,9 +510,9 @@
     const VK_BROWSER_HOME = 0xAC;
 
     // Media keys
-    const VK_VOLUME_MUTE = 0xB5;
-    const VK_VOLUME_DOWN = 0xB6;
-    const VK_VOLUME_UP = 0xB7;
+    const VK_VOLUME_MUTE = 0xAD;
+    const VK_VOLUME_DOWN = 0xAE;
+    const VK_VOLUME_UP = 0xAF;
     const VK_MEDIA_NEXT_TRACK = 0xB0;
     const VK_MEDIA_PREV_TRACK = 0xB1;
     const VK_MEDIA_STOP = 0xB2;
@@ -2091,9 +2089,8 @@
                     deltaMode: event.deltaMode  // Unit mode (pixels, lines, pages)
                 }, wParam);
             }, {
-                // Explicit passive: false is required. Chrome defaults document/window wheel
-                // listeners to passive when omitted, preventing preventDefault(). msgProc uses
-                // preventDefault() for MSG_MOUSEWHEEL to block page scrolling (e.g. Ctrl+Wheel zoom).
+                // Chrome defaults document wheel listeners to passive; passive: false lets
+                // msgProc block scrolling (return false or event.preventDefault()).
                 passive: false
             });
         },
