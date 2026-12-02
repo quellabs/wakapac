@@ -2103,8 +2103,9 @@
                 }, wParam);
             }, {
                 // Explicit passive: false is required. Chrome defaults document/window wheel
-                // listeners to passive when omitted, preventing preventDefault(). msgProc uses
-                // preventDefault() for MSG_MOUSEWHEEL to block page scrolling (e.g. Ctrl+Wheel zoom).
+                // listeners to passive when omitted, preventing preventDefault(). msgProc blocks
+                // page scrolling for MSG_MOUSEWHEEL (e.g. Ctrl+Wheel zoom) by returning false or
+                // calling event.preventDefault(); both end in preventDefault() on this event.
                 passive: false
             });
         },
