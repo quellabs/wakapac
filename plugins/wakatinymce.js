@@ -61,6 +61,16 @@
 (function () {
     "use strict";
 
+    // Support standalone loading while using the host's plugin base when present.
+    const MSG_PLUGIN = globalThis.wakaPAC?.MSG_PLUGIN ?? 0x2000;
+
+    // =========================================================================
+    // MESSAGES
+    // =========================================================================
+
+    const MSG_EDITOR_READY = MSG_PLUGIN + 0x500;
+    const MSG_EDITOR_ERROR = MSG_PLUGIN + 0x501;
+
     // =========================================================================
     // TinyMCE script bootstrap
     // =========================================================================
@@ -465,6 +475,10 @@
     // =========================================================================
 
     window.WakaTinyMCE = {
+        // Message IDs are available before wakaPAC.use(), relative to MSG_PLUGIN.
+        MSG_EDITOR_READY: MSG_EDITOR_READY,
+        MSG_EDITOR_ERROR: MSG_EDITOR_ERROR,
+
 
         /**
          * Called on plugin initialization through wakaPAC.use()
@@ -504,13 +518,11 @@
                 _defaultEditorConfig.height = options.height;
             }
 
-            // Derive message constants from the host's MSG_PLUGIN base.
-            const MSG_EDITOR_READY = pac.MSG_PLUGIN + 0x200;
-            const MSG_EDITOR_ERROR = pac.MSG_PLUGIN + 0x201;
-
-            // Attach constants so components can reference WakaTinyMCE.MSG_EDITOR_READY etc.
-            this.MSG_EDITOR_READY = MSG_EDITOR_READY;
-            this.MSG_EDITOR_ERROR = MSG_EDITOR_ERROR;
+            // Use the public message IDs for delivery as well as comparisons.
+            const {
+                MSG_EDITOR_READY,
+                MSG_EDITOR_ERROR
+            } = this;
 
             const msgConstants = {
                 MSG_EDITOR_READY,

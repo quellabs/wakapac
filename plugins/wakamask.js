@@ -64,14 +64,22 @@
  * ║    - IME composition (event.key === 'Process') is not intercepted. Composed text     ║
  * ║      lands in the field unmasked; the field will format correctly on the next        ║
  * ║      plain keystroke, paste, or WakaMask.setValue() call, but not while composing.   ║
- * ║    - MSG_PLUGIN offsets below assume no other installed plugin has claimed the       ║
- * ║      0x200 range. WakaYouTube/WakaVideo use 0x100–0x10C; if you have other plugins   ║
- * ║      installed, check their offsets don't collide with this one.                     ║
+ * ║    - Message IDs 0x2400-0x2401 are reserved for WakaMask.                            ║
  * ║                                                                                      ║
  * ╚══════════════════════════════════════════════════════════════════════════════════════╝
  */
 (function() {
     "use strict";
+
+    // Support standalone loading while using the host's plugin base when present.
+    const MSG_PLUGIN = globalThis.wakaPAC?.MSG_PLUGIN ?? 0x2000;
+
+    // =========================================================================
+    // MESSAGES
+    // =========================================================================
+
+    const MSG_MASK_COMPLETE = MSG_PLUGIN + 0x400;
+    const MSG_MASK_REJECT = MSG_PLUGIN + 0x401;
 
     // =========================================================================
     // Pattern parsing
@@ -588,17 +596,17 @@
     // =========================================================================
 
     window.WakaMask = {
+        // Message IDs are available before wakaPAC.use(), relative to MSG_PLUGIN.
+        MSG_MASK_COMPLETE: MSG_MASK_COMPLETE,
+        MSG_MASK_REJECT  : MSG_MASK_REJECT,
+
 
         createPacPlugin(pac, _options = {}) {
-            // Derive message constants from the host's MSG_PLUGIN base.
-            const MSG_MASK_COMPLETE = pac.MSG_PLUGIN + 0x200;
-            const MSG_MASK_REJECT = pac.MSG_PLUGIN + 0x201;
-
-            // Attach constants so components can reference WakaMask.MSG_MASK_COMPLETE etc.
-            this.MSG_MASK_COMPLETE = MSG_MASK_COMPLETE;
-            this.MSG_MASK_REJECT = MSG_MASK_REJECT;
-
-            const msgConstants = { MSG_MASK_COMPLETE, MSG_MASK_REJECT };
+            // Use the public message IDs for delivery as well as comparisons.
+            const msgConstants = {
+                MSG_MASK_COMPLETE: this.MSG_MASK_COMPLETE,
+                MSG_MASK_REJECT  : this.MSG_MASK_REJECT
+            };
 
             // Installed once, for the lifetime of the page — intercepts MSG_KEYDOWN,
             // MSG_CHAR, and MSG_PASTE for every masked input on every container,

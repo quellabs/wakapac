@@ -66,6 +66,22 @@
 (function() {
     "use strict";
 
+    // Support standalone loading while using the host's plugin base when present.
+    const MSG_PLUGIN = globalThis.wakaPAC?.MSG_PLUGIN ?? 0x2000;
+
+    // =========================================================================
+    // MESSAGES
+    // =========================================================================
+
+    const MSG_GALLERY_READY = MSG_PLUGIN + 0x300;
+    const MSG_GALLERY_ERROR = MSG_PLUGIN + 0x301;
+    const MSG_BEFORE_OPEN = MSG_PLUGIN + 0x302;
+    const MSG_AFTER_OPEN = MSG_PLUGIN + 0x303;
+    const MSG_BEFORE_CLOSE = MSG_PLUGIN + 0x304;
+    const MSG_AFTER_CLOSE = MSG_PLUGIN + 0x305;
+    const MSG_BEFORE_SLIDE = MSG_PLUGIN + 0x306;
+    const MSG_AFTER_SLIDE = MSG_PLUGIN + 0x307;
+
     // =========================================================================
     // lightGallery v2 CDN assets
     // =========================================================================
@@ -200,6 +216,16 @@
     // =========================================================================
 
     window.wakaLightGallery = {
+        // Message IDs are available before wakaPAC.use(), relative to MSG_PLUGIN.
+        MSG_GALLERY_READY: MSG_GALLERY_READY,
+        MSG_GALLERY_ERROR: MSG_GALLERY_ERROR,
+        MSG_BEFORE_OPEN  : MSG_BEFORE_OPEN,
+        MSG_AFTER_OPEN   : MSG_AFTER_OPEN,
+        MSG_BEFORE_CLOSE : MSG_BEFORE_CLOSE,
+        MSG_AFTER_CLOSE  : MSG_AFTER_CLOSE,
+        MSG_BEFORE_SLIDE : MSG_BEFORE_SLIDE,
+        MSG_AFTER_SLIDE  : MSG_AFTER_SLIDE,
+
 
         /**
          * Called on plugin initialization through wakaPAC.use().
@@ -229,19 +255,8 @@
                 plugins: options.plugins ?? []
             };
 
-            // Derive message constants from the host's MSG_PLUGIN base.
-            const MSG_GALLERY_READY = pac.MSG_PLUGIN + 0x300;
-            const MSG_GALLERY_ERROR = pac.MSG_PLUGIN + 0x301;
-            const MSG_BEFORE_OPEN = pac.MSG_PLUGIN + 0x302;
-            const MSG_AFTER_OPEN = pac.MSG_PLUGIN + 0x303;
-            const MSG_BEFORE_CLOSE = pac.MSG_PLUGIN + 0x304;
-            const MSG_AFTER_CLOSE = pac.MSG_PLUGIN + 0x305;
-            const MSG_BEFORE_SLIDE = pac.MSG_PLUGIN + 0x306;
-            const MSG_AFTER_SLIDE = pac.MSG_PLUGIN + 0x307;
-
-            // Expose constants so components can reference them as
-            // WakaLightGallery.MSG_GALLERY_READY etc.
-            Object.assign(this, {
+            // Use the public message IDs for delivery as well as comparisons.
+            const {
                 MSG_GALLERY_READY,
                 MSG_GALLERY_ERROR,
                 MSG_BEFORE_OPEN,
@@ -250,7 +265,7 @@
                 MSG_AFTER_CLOSE,
                 MSG_BEFORE_SLIDE,
                 MSG_AFTER_SLIDE
-            });
+            } = this;
 
             // =====================================================================
             // Pending init queue

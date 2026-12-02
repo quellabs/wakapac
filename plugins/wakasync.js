@@ -20,6 +20,17 @@
 (function () {
     "use strict";
 
+    // Support standalone loading while using the host's plugin base when present.
+    const MSG_PLUGIN = globalThis.wakaPAC?.MSG_PLUGIN ?? 0x2000;
+
+    // =========================================================================
+    // MESSAGES
+    // =========================================================================
+
+    const MSG_HTTP_SUCCESS = MSG_PLUGIN + 0x200;
+    const MSG_HTTP_ERROR = MSG_PLUGIN + 0x201;
+    const MSG_HTTP_ABORT = MSG_PLUGIN + 0x202;
+
     const VERSION = '1.3.0';
 
     /**
@@ -27,6 +38,11 @@
      * @constructor
      */
     function WakaSync() {
+        // Available before plugin installation, matching the constructor statics.
+        this.MSG_HTTP_SUCCESS = WakaSync.MSG_HTTP_SUCCESS;
+        this.MSG_HTTP_ERROR = WakaSync.MSG_HTTP_ERROR;
+        this.MSG_HTTP_ABORT = WakaSync.MSG_HTTP_ABORT;
+
         // Request tracking for grouping and cancellation
         this._requestGroups = new Map();
 
@@ -65,8 +81,11 @@
          * automatic request cancellation on destroy.
          *
          * WakaSync has no dependency on wakaPAC. The pac reference is received
-         * as an argument and used solely for postMessage delivery and reading
-         * the MSG_USER constant.
+         * as an argument and used for postMessage delivery.
+         *
+         * Component-bound this._http request methods return a numeric request ID,
+         * not a Promise. Results arrive in msgProc with that ID in event.wParam.
+         * Standalone wakaSync request methods return Promises instead.
          *
          * Message contract delivered to msgProc:
          *
@@ -81,17 +100,12 @@
             const self = this;
             let nextRequestId = 0;
 
-            // Derive message constants from the host's MSG_PLUGIN base.
-            // WakaSync never hardcodes these values.
-            const MSG_HTTP_SUCCESS = pac.MSG_PLUGIN + 0x200;
-            const MSG_HTTP_ERROR = pac.MSG_PLUGIN + 0x201;
-            const MSG_HTTP_ABORT = pac.MSG_PLUGIN + 0x202;
-
-            // Attach message constants so components can reference
-            // them as wakaSync.MSG_HTTP_SUCCESS etc.
-            this.MSG_HTTP_SUCCESS = MSG_HTTP_SUCCESS;
-            this.MSG_HTTP_ERROR   = MSG_HTTP_ERROR;
-            this.MSG_HTTP_ABORT   = MSG_HTTP_ABORT;
+            // Use the public message IDs for delivery as well as comparisons.
+            const {
+                MSG_HTTP_SUCCESS,
+                MSG_HTTP_ERROR,
+                MSG_HTTP_ABORT
+            } = WakaSync;
 
             /**
              * Initiates an HTTP request and delivers the result as a message
@@ -1388,6 +1402,12 @@
 
     // Static version property
     WakaSync.VERSION = VERSION;
+
+    // Public message IDs use wakaPAC's reserved MSG_PLUGIN base.
+    // Keep these available even when wakaPAC is not loaded or installed yet.
+    WakaSync.MSG_HTTP_SUCCESS = MSG_HTTP_SUCCESS;
+    WakaSync.MSG_HTTP_ERROR = MSG_HTTP_ERROR;
+    WakaSync.MSG_HTTP_ABORT = MSG_HTTP_ABORT;
 
     // Create default instance
     const wakaSync = new WakaSync();
