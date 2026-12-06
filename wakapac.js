@@ -5358,7 +5358,9 @@
     };
 
     /**
-     * Visible binding - Shows/hides elements by managing display CSS
+     * Visible binding - Shows/hides elements by managing display CSS. Showing also
+     * overrides an authored inline display: none; a stylesheet rule that hides the
+     * element is only overridden after the binding itself has hidden it.
      * @param {Runtime} context - The PAC component context
      * @param {Element} element - The container element
      * @param value - The evaluated expression
@@ -5370,6 +5372,12 @@
             if (element.hasAttribute('data-pac-hidden')) {
                 Utils.restoreOriginalDisplay(element);
                 element.removeAttribute('data-pac-hidden');
+                return;
+            }
+
+            // Authored with inline display: none and visible from the first render on
+            if (element.style.display === 'none') {
+                element.style.display = 'block';
             }
         } else {
             if (!element.hasAttribute('data-pac-hidden')) {
