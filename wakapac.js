@@ -803,34 +803,43 @@
         },
 
         /**
-         * Captures an element's current display value into data-pac-orig-display before hiding.
-         * Reads the inline style first to avoid a forced synchronous layout recalculation.
-         * Falls back to getComputedStyle deferred via requestAnimationFrame when no inline
-         * style is set, so the read never blocks a style write.
+         * Captures an element's inline display value into data-pac-orig-display before hiding.
+         * Only the inline value is kept: an empty one means the stylesheet decides the display,
+         * which restoreOriginalDisplay hands back to it. An inline display: none is not captured,
+         * so restoreOriginalDisplay shows that element as block.
          * @param {Element} element
          */
         captureOriginalDisplay(element) {
             const inlineDisplay = element.style.display;
 
-            // Inline style is set and visible — capture it directly without touching the layout engine
-            if (inlineDisplay && inlineDisplay !== 'none') {
+            if (inlineDisplay !== 'none') {
                 element.setAttribute('data-pac-orig-display', inlineDisplay);
+            }
+        },
+
+        /**
+         * Shows an element hidden after captureOriginalDisplay: restores its inline display, or
+         * clears the inline style so the stylesheet's display (flex, grid, inline...) applies.
+         * An element that is still hidden then, by an authored inline display: none or a
+         * stylesheet rule, is shown as block.
+         * @param {Element} element
+         */
+        restoreOriginalDisplay(element) {
+            const originalDisplay = element.getAttribute('data-pac-orig-display');
+
+            element.removeAttribute('data-pac-orig-display');
+
+            if (originalDisplay === null) {
+                element.style.display = 'block';
                 return;
             }
 
-            // No inline style — we'd need getComputedStyle, but calling it before a style write
-            // forces a synchronous layout recalculation. Defer to rAF so the read happens after
-            // the current paint cycle. Store an empty sentinel now so we don't repeat this.
-            if (!inlineDisplay) {
-                element.setAttribute('data-pac-orig-display', '');
+            element.style.display = originalDisplay;
 
-                requestAnimationFrame(() => {
-                    const computed = getComputedStyle(element).display;
-
-                    if (computed && computed !== 'none') {
-                        element.setAttribute('data-pac-orig-display', computed);
-                    }
-                });
+            // Only an empty value can leave the element hidden by a stylesheet rule. Reading the
+            // computed style forces a style recalculation, so it is skipped for inline values.
+            if (originalDisplay === '' && getComputedStyle(element).display === 'none') {
+                element.style.display = 'block';
             }
         },
 
@@ -5349,7 +5358,9 @@
     };
 
     /**
-     * Visible binding - Shows/hides elements by managing display CSS
+     * Visible binding - Shows/hides elements by managing display CSS. Showing also
+     * overrides an authored inline display: none; a stylesheet rule that hides the
+     * element is only overridden after the binding itself has hidden it.
      * @param {Runtime} context - The PAC component context
      * @param {Element} element - The container element
      * @param value - The evaluated expression
@@ -5359,16 +5370,18 @@
 
         if (shouldShow) {
             if (element.hasAttribute('data-pac-hidden')) {
-                element.style.display = element.getAttribute('data-pac-orig-display') || 'block';
+                Utils.restoreOriginalDisplay(element);
                 element.removeAttribute('data-pac-hidden');
-                element.removeAttribute('data-pac-orig-display');
+                return;
+            }
+
+            // Authored with inline display: none and visible from the first render on
+            if (element.style.display === 'none') {
+                element.style.display = 'block';
             }
         } else {
             if (!element.hasAttribute('data-pac-hidden')) {
-                if (!element.hasAttribute('data-pac-orig-display')) {
-                    Utils.captureOriginalDisplay(element);
-                }
-
+                Utils.captureOriginalDisplay(element);
                 element.style.display = 'none';
                 element.setAttribute('data-pac-hidden', 'true');
             }
