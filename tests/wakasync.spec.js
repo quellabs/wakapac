@@ -70,3 +70,66 @@ for (const bundle of ['wakasync.js', 'wakasync.min.js']) {
         expect(results.data).toEqual({ value: 'loaded' });
     });
 }
+
+for (const bundle of ['wakasync.js', 'wakasync.min.js']) {
+    test(`${bundle}: an HTTP error carries its parsed body as data`, async ({ page }) => {
+        await page.route('**/refused', route => route.fulfill({
+            status:      422,
+            contentType: 'application/json',
+            body:        JSON.stringify({ ok: false, message: 'Refused' })
+        }));
+        await page.route('**/broken', route => route.fulfill({
+            status:      500,
+            contentType: 'application/json',
+            body:        '{not json'
+        }));
+        await page.goto('/');
+        await page.addScriptTag({ url: '/wakapac.js' });
+        await page.addScriptTag({ url: `/plugins/${bundle}` });
+
+        const results = await page.evaluate(async () => {
+            const client = window.wakaSync;
+            const host = {
+                MSG_PLUGIN: window.wakaPAC.MSG_PLUGIN,
+                messages:   [],
+                postMessage(...args) {
+                    this.messages.push(args);
+                }
+            };
+            const component = {};
+            const plugin = client.createPacPlugin(host);
+            plugin.onComponentCreated(component, 'app', {});
+
+            const waitForMessages = async (count) => {
+                while (host.messages.length < count) {
+                    await new Promise(resolve => setTimeout(resolve, 10));
+                }
+            };
+
+            // One at a time: a component's new request cancels its pending one.
+            component._http.post('/refused', {});
+            await waitForMessages(1);
+            component._http.get('/broken');
+            await waitForMessages(2);
+
+            const rejection = await client.post('/refused', {}).catch(error => error);
+            const byUrl = (url) => host.messages.find(args => args[4].url.endsWith(url));
+
+            return {
+                refusedStatus: byUrl('/refused')[3],
+                refusedData:   byUrl('/refused')[4].data,
+                brokenStatus:  byUrl('/broken')[3],
+                brokenData:    byUrl('/broken')[4].data === undefined,
+                promiseData:   rejection.data,
+                promiseCode:   rejection.code
+            };
+        });
+
+        expect(results.refusedStatus).toBe(422);
+        expect(results.refusedData).toEqual({ ok: false, message: 'Refused' });
+        expect(results.brokenStatus).toBe(500);
+        expect(results.brokenData).toBe(true);
+        expect(results.promiseData).toEqual({ ok: false, message: 'Refused' });
+        expect(results.promiseCode).toBe('HTTP_422');
+    });
+}
