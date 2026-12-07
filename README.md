@@ -85,7 +85,9 @@ WakaSync's HTTP message constants (`MSG_HTTP_SUCCESS`, `MSG_HTTP_ERROR`, and
 installation. After `wakaPAC.use(wakaSync)`, component-bound `this._http` request
 methods return a numeric request ID, with results delivered through `msgProc`
 and the ID in `event.wParam`. Standalone `wakaSync` request methods return
-Promises instead.
+Promises instead. When the server answers with an error status, the parsed
+response body is in `event.detail.data` of `MSG_HTTP_ERROR` (and in `error.data`
+for a rejected Promise), so a JSON error message can be shown as sent.
 
 Plugin message IDs use offsets from `MSG_PLUGIN`, reserving separate ranges for
 unrelated events. Plugins read `wakaPAC.MSG_PLUGIN` when loaded, using the standard

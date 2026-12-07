@@ -115,6 +115,7 @@
 
             this._pac.postMessage(requestContext.pacId, this._MSG_HTTP_ERROR, requestContext.requestId, status, {
                 error : error,
+                data  : error.data,
                 url   : requestContext.url,
                 method: requestContext.method,
                 status: status,
@@ -372,7 +373,8 @@
          * Message contract delivered to msgProc:
          *
          *   MSG_HTTP_SUCCESS  wParam=requestId  lParam=0           detail={ data, url, method, timing }
-         *   MSG_HTTP_ERROR    wParam=requestId  lParam=httpStatus  detail={ error, url, method, status, code }
+         *   MSG_HTTP_ERROR    wParam=requestId  lParam=httpStatus  detail={ error, data, url, method, status, code }
+         *                     data is the parsed body of an HTTP error response; undefined otherwise.
          *   MSG_HTTP_ABORT    wParam=requestId  lParam=0           detail={ error, url, method }
          *
          * @param {Object} pac - The wakaPAC object, passed by wakaPAC.use()
@@ -1280,11 +1282,7 @@
             }
 
             if (!config.validateStatus(response)) {
-                const errorText = await this.safeGetResponseText(response);
-                const error = new Error(`HTTP ${response.status}: ${response.statusText}${errorText ? ` - ${errorText}` : ''}`);
-                error.code = `HTTP_${response.status}`;
-                error.response = response;
-                throw error;
+                throw await this.createStatusError(response, config.responseType);
             }
 
             if (config.method === 'HEAD' || [204, 205, 304].includes(response.status)) {
@@ -1292,6 +1290,39 @@
             }
 
             return this.parseResponse(response, config.responseType);
+        },
+
+        /**
+         * Builds the error for a response whose status failed validation.
+         * The error carries the response and its body, parsed like a successful
+         * response would be, as error.data (undefined when the body can't be parsed).
+         * @param {Response} response - Fetch response
+         * @param {string} responseType - Response type
+         * @returns {Promise<Error>} Error with code, response and data
+         */
+        async createStatusError(response, responseType) {
+            const errorText = await this.safeGetResponseText(response);
+            const error = new Error(`HTTP ${response.status}: ${response.statusText}${errorText ? ` - ${errorText}` : ''}`);
+
+            error.code = `HTTP_${response.status}`;
+            error.response = response;
+            error.data = await this.parseErrorBody(response, responseType);
+
+            return error;
+        },
+
+        /**
+         * Parses an error response's body, or returns undefined when it can't be parsed.
+         * @param {Response} response - Fetch response
+         * @param {string} responseType - Response type
+         * @returns {Promise<*>} Parsed body or undefined
+         */
+        async parseErrorBody(response, responseType) {
+            try {
+                return await this.parseResponse(response, responseType);
+            } catch {
+                return undefined;
+            }
         },
 
         /**
